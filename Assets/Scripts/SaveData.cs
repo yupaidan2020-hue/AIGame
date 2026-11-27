@@ -68,6 +68,8 @@ namespace MosslightFrontier
         public string worldId;
         public float x;
         public float z;
+        // Places the player has discovered in this world (serialized MapMarker strings).
+        public List<string> mapMarkers = new List<string>();
     }
 
     [Serializable]

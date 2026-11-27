@@ -327,6 +327,7 @@ namespace MosslightFrontier
         private float blockedTimer;
         private int routineOrder;
         private NpcActor talkingTo;
+        private Vector3 homePosition;
         private Transform leftLeg;
         private Transform rightLeg;
         private Transform leftArm;
@@ -337,6 +338,7 @@ namespace MosslightFrontier
             game = owner;
             displayName = name;
             kind = npcKind;
+            homePosition = transform.position;
             routineOrder = ++nextRoutineOrder;
             GameObject text = new GameObject("Nameplate");
             text.transform.SetParent(transform, false);
@@ -384,9 +386,26 @@ namespace MosslightFrontier
             rightArm = armB;
         }
 
+        /// <summary>True if the NPC has dropped out of the world (e.g. the ground chunk under it was unloaded).</summary>
+        public bool HasFallen => transform.position.y < -4f;
+
+        /// <summary>Puts the NPC back where it was created and restarts its routine.</summary>
+        public void ReturnHome()
+        {
+            if (controller != null) controller.enabled = false;
+            transform.position = homePosition;
+            verticalVelocity = 0f;
+            routeIndex = 0;
+            blockedTimer = 0f;
+            pauseTimer = UnityEngine.Random.Range(0.5f, 2f);
+            if (talkingTo != null) EndConversation();
+            if (controller != null) controller.enabled = true;
+        }
+
         private void Update()
         {
             if (game == null || controller == null) return;
+            if (HasFallen) ReturnHome();
             ApplyGravity();
             if (talkingTo != null)
             {

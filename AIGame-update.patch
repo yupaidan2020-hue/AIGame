@@ -1,0 +1,918 @@
+diff --git a/Assets/Scripts/GameManager.cs b/Assets/Scripts/GameManager.cs
+index 67996e0..6ac7bf4 100644
+--- a/Assets/Scripts/GameManager.cs
++++ b/Assets/Scripts/GameManager.cs
+@@ -55,6 +55,15 @@ public sealed class GameManager : MonoBehaviour
+         private Renderer buildGhostRenderer;
+         private GameObject portal;
+         private Vector3 portalPosition = new Vector3(0, 0, 25f);
++        private readonly List<NpcActor> villageResidents = new List<NpcActor>();
++        private float residentCheckTimer;
++        private readonly Dictionary<string, MapMarker> discoveredMarkers = new Dictionary<string, MapMarker>();
++        private readonly List<MapMarker> mapMarkerCache = new List<MapMarker>();
++        private float mapMarkerCacheTime = -10f;
++        private static Material skyMaterial;
++        private static Texture2D groundTexture;
++        private static readonly Dictionary<int, Material> GroundMaterialCache = new Dictionary<int, Material>();
++        public string TrackedMarkerId { get; private set; } = "village";
+ 
+         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+         private static void Bootstrap()
+@@ -90,12 +99,16 @@ private void Awake()
+ 
+         private void SetupLighting()
+         {
+-            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
+-            RenderSettings.ambientLight = new Color(0.52f, 0.58f, 0.49f);
++            // Tri-light ambient gives shaded sides a cool sky tint and a warm bounce from the ground,
++            // which reads far better than one flat colour.
++            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
++            RenderSettings.ambientSkyColor = new Color(0.56f, 0.66f, 0.78f);
++            RenderSettings.ambientEquatorColor = new Color(0.47f, 0.54f, 0.43f);
++            RenderSettings.ambientGroundColor = new Color(0.25f, 0.25f, 0.18f);
+             RenderSettings.fog = true;
+-            RenderSettings.fogColor = new Color(0.55f, 0.61f, 0.51f);
++            RenderSettings.fogColor = new Color(0.62f, 0.72f, 0.74f);
+             RenderSettings.fogMode = FogMode.ExponentialSquared;
+-            RenderSettings.fogDensity = 0.0046f;
++            RenderSettings.fogDensity = 0.0042f;
+             Light light = FindAnyObjectByType<Light>();
+             if (light == null)
+             {
+@@ -103,9 +116,12 @@ private void SetupLighting()
+                 light = sun.AddComponent<Light>();
+                 light.type = LightType.Directional;
+             }
+-            light.color = new Color(1f, 0.91f, 0.73f);
+-            light.intensity = 1.35f;
++            light.color = new Color(1f, 0.9f, 0.72f);
++            light.intensity = 1.3f;
++            light.shadows = LightShadows.Soft;
++            light.shadowStrength = 0.85f;
+             light.transform.rotation = Quaternion.Euler(48, -28, 0);
++            RenderSettings.sun = light;
+         }
+ 
+         private void Update()
+@@ -151,6 +167,7 @@ private void Update()
+             Player.Move(move, MovementSpeed, kb != null && gameplayInput && kb.spaceKey.wasPressedThisFrame,
+                 kb != null && gameplayInput && kb.spaceKey.isPressed, kb != null && gameplayInput && kb.leftCtrlKey.isPressed);
+             UpdateWorldStreaming(Player.transform.position);
++            UpdateVillageResidents();
+ 
+             Vector3 cursorWorld = BuildMode ? GetBuildGroundPoint() : GetCursorWorldPoint();
+             if (BuildMode) UpdateBuildPreview(cursorWorld);
+@@ -196,6 +213,7 @@ public void ShowMenu()
+                 MainCamera.transform.position = new Vector3(0, 32, -39);
+                 MainCamera.transform.rotation = Quaternion.Euler(37, 0, 0);
+                 MainCamera.backgroundColor = new Color(0.09f, 0.14f, 0.15f);
++                ApplyWorldSky(false);
+             }
+             interactionPrompt = string.Empty;
+             interactionPromptTimer = 0;
+@@ -235,6 +253,7 @@ public void EnterWorld(string characterId, string worldId)
+             Cursor.lockState = CursorLockMode.Locked;
+             Cursor.visible = false;
+             MainCamera.backgroundColor = new Color(0.31f, 0.42f, 0.35f);
++            ApplyWorldSky(true);
+             WorldVisitData visit = GetOrCreateVisit(Character, World);
+             Vector3 playerPosition = Mathf.Abs(visit.x) < 0.01f && Mathf.Abs(visit.z) < 0.01f
+                 ? WorldGenerator.VillageSpawnPoint
+@@ -269,6 +288,7 @@ private void BuildWorld(Vector3 startingPosition)
+             CleanupWorld();
+             worldRoot = new GameObject("World - " + World.name).transform;
+             worldRoot.position = Vector3.zero;
++            LoadSavedMapMarkers();
+             resourceRoot = new GameObject("Streamed wilderness chunks").transform;
+             resourceRoot.SetParent(worldRoot, false);
+             structureRoot = new GameObject("Player structures").transform;
+@@ -318,7 +338,7 @@ private void LoadChunk(int chunkX, int chunkZ)
+             float size = WorldGenerator.ChunkSize;
+             float variation = Mathf.PerlinNoise((chunkX + World.seed * 0.001f) * 0.16f, (chunkZ - World.seed * 0.001f) * 0.16f);
+             Color groundColor = Color.Lerp(new Color(0.31f, 0.4f, 0.29f), new Color(0.36f, 0.44f, 0.32f), variation * 0.38f);
+-            GameObject ground = MakePrimitive(PrimitiveType.Plane, "Mosslight ground", chunk, new Vector3(size * 0.5f, 0, size * 0.5f), new Vector3(size / 10f, 1, size / 10f), ColorMat(groundColor));
++            GameObject ground = MakePrimitive(PrimitiveType.Plane, "Mosslight ground", chunk, new Vector3(size * 0.5f, 0, size * 0.5f), new Vector3(size / 10f, 1, size / 10f), GroundMat(groundColor));
+             ground.isStatic = true;
+ 
+             List<ResourceRecord> records = WorldGenerator.EnsureChunkResources(World, chunkX, chunkZ);
+@@ -327,7 +347,8 @@ private void LoadChunk(int chunkX, int chunkZ)
+ 
+             System.Random random = new System.Random(WorldGenerator.ChunkSeed(World.seed, chunkX, chunkZ) ^ 0xF011A);
+             Material bark = ColorMat(new Color(0.29f, 0.2f, 0.13f));
+-            Material[] leaves = { ColorMat(new Color(0.16f, 0.3f, 0.22f)), ColorMat(new Color(0.2f, 0.36f, 0.25f)), ColorMat(new Color(0.28f, 0.41f, 0.27f)) };
++            Material[] leaves = { ColorMat(new Color(0.16f, 0.3f, 0.22f)), ColorMat(new Color(0.2f, 0.36f, 0.25f)), ColorMat(new Color(0.28f, 0.41f, 0.27f)),
++                ColorMat(new Color(0.13f, 0.27f, 0.2f)), ColorMat(new Color(0.24f, 0.4f, 0.21f)), ColorMat(new Color(0.33f, 0.46f, 0.26f)) };
+             int treeCount = random.Next(1, 4);
+             for (int i = 0; i < treeCount; i++)
+             {
+@@ -424,6 +445,7 @@ private void CreateRoadsideHamlet(Transform chunk, int chunkX, int chunkZ, List<
+             }
+             if (!found) return;
+ 
++            RegisterMapMarker("hamlet_" + chunkX + "_" + chunkZ, MapMarkerKind.Hamlet, "Wayfarer hamlet", site.x, site.z);
+             string name = "Wayfarer hamlet " + chunkX + "_" + chunkZ;
+             Material plaster = ColorMat(new Color(0.57f, 0.53f, 0.42f));
+             Material timber = ColorMat(new Color(0.29f, 0.2f, 0.14f));
+@@ -480,6 +502,7 @@ private void CreateWildernessCampsite(Transform chunk, int chunkX, int chunkZ, L
+             Transform camp = new GameObject("Roadside camp").transform;
+             camp.SetParent(chunk, false);
+             camp.position = site;
++            RegisterMapMarker("camp_" + chunkX + "_" + chunkZ, MapMarkerKind.Camp, "Roadside camp", site.x, site.z);
+             camp.rotation = Quaternion.Euler(0, random.Next(0, 360), 0);
+             Material canvas = ColorMat(random.Next(2) == 0 ? new Color(0.53f, 0.35f, 0.22f) : new Color(0.48f, 0.49f, 0.34f));
+             Material seam = ColorMat(new Color(0.28f, 0.24f, 0.18f));
+@@ -647,9 +670,237 @@ private void CreateDeciduousVisual(Transform parent, Vector3 position, float hei
+             }
+         }
+ 
++        // ---- Village residents ----------------------------------------------------------------
++
++        // Village residents live outside the streamed chunks. If one ever ends up below the world
++        // (for example after loading a save far from the village) it is put back at its post.
++        private void UpdateVillageResidents()
++        {
++            residentCheckTimer -= Time.unscaledDeltaTime;
++            if (residentCheckTimer > 0f) return;
++            residentCheckTimer = 1f;
++            for (int i = villageResidents.Count - 1; i >= 0; i--)
++            {
++                NpcActor resident = villageResidents[i];
++                if (resident == null) { villageResidents.RemoveAt(i); continue; }
++                if (resident.HasFallen) resident.ReturnHome();
++            }
++        }
++
++        // ---- Map -------------------------------------------------------------------------------
++
++        public Vector2 PlayerMapPosition => Player != null ? new Vector2(Player.transform.position.x, Player.transform.position.z) : Vector2.zero;
++        public float PlayerYaw => Player != null ? Player.transform.eulerAngles.y : 0f;
++
++        /// <summary>Every place currently shown on the map (village, gate, discovered places, your stations).</summary>
++        public IReadOnlyList<MapMarker> MapMarkers
++        {
++            get
++            {
++                if (Time.unscaledTime - mapMarkerCacheTime > 0.4f) RebuildMapMarkerCache();
++                return mapMarkerCache;
++            }
++        }
++
++        public MapMarker TrackedMarker
++        {
++            get
++            {
++                if (string.IsNullOrEmpty(TrackedMarkerId)) return null;
++                IReadOnlyList<MapMarker> markers = MapMarkers;
++                for (int i = 0; i < markers.Count; i++)
++                    if (markers[i].id == TrackedMarkerId) return markers[i];
++                return null;
++            }
++        }
++
++        public void ToggleTrackedMarker(MapMarker marker)
++        {
++            if (marker == null) return;
++            if (TrackedMarkerId == marker.id)
++            {
++                TrackedMarkerId = string.Empty;
++                ShowNotice("Stopped tracking " + marker.label);
++            }
++            else
++            {
++                TrackedMarkerId = marker.id;
++                ShowNotice("Tracking " + marker.label);
++            }
++        }
++
++        private void RebuildMapMarkerCache()
++        {
++            mapMarkerCacheTime = Time.unscaledTime;
++            mapMarkerCache.Clear();
++            mapMarkerCache.Add(new MapMarker { id = "village", kind = MapMarkerKind.Village, label = "Hollowglen village", position = WorldGenerator.VillageCenter });
++            mapMarkerCache.Add(new MapMarker { id = "gate", kind = MapMarkerKind.Gate, label = "The Rift Gate", position = new Vector2(portalPosition.x, portalPosition.z) });
++            foreach (KeyValuePair<string, MapMarker> pair in discoveredMarkers) mapMarkerCache.Add(pair.Value);
++            if (World == null || World.buildings == null) return;
++            for (int i = 0; i < World.buildings.Count; i++)
++            {
++                BuildRecord record = World.buildings[i];
++                if (record == null || record.kind != BuildKind.Station) continue;
++                mapMarkerCache.Add(new MapMarker
++                {
++                    id = "station_" + record.id,
++                    kind = MapMarkerKind.Station,
++                    label = "Your " + StationLabel(record.stationKind),
++                    position = new Vector2(record.x, record.z)
++                });
++            }
++        }
++
++        private void LoadSavedMapMarkers()
++        {
++            discoveredMarkers.Clear();
++            mapMarkerCacheTime = -10f;
++            if (Character == null || World == null) return;
++            WorldVisitData visit = Character.Visit(World.id);
++            if (visit.mapMarkers == null) { visit.mapMarkers = new List<string>(); return; }
++            for (int i = 0; i < visit.mapMarkers.Count; i++)
++            {
++                MapMarker marker = MapMarker.Parse(visit.mapMarkers[i]);
++                if (marker != null && !discoveredMarkers.ContainsKey(marker.id)) discoveredMarkers.Add(marker.id, marker);
++            }
++        }
++
++        private void RegisterMapMarker(string id, MapMarkerKind kind, string label, float x, float z)
++        {
++            if (discoveredMarkers.ContainsKey(id)) return;
++            MapMarker marker = new MapMarker { id = id, kind = kind, label = label, position = new Vector2(x, z) };
++            discoveredMarkers.Add(id, marker);
++            mapMarkerCacheTime = -10f;
++            if (Character != null && World != null)
++            {
++                WorldVisitData visit = Character.Visit(World.id);
++                if (visit.mapMarkers == null) visit.mapMarkers = new List<string>();
++                visit.mapMarkers.Add(marker.Serialize());
++            }
++            if (IsPlaying) ShowNotice("Discovered \u00b7 " + label);
++        }
++
++        // ---- Look: sky and ground ---------------------------------------------------------------
++
++        private void ApplyWorldSky(bool inWorld)
++        {
++            if (MainCamera == null) return;
++            if (!inWorld) { MainCamera.clearFlags = CameraClearFlags.SolidColor; return; }
++            if (skyMaterial == null)
++            {
++                Shader shader = Shader.Find("Skybox/Procedural");
++                if (shader != null)
++                {
++                    skyMaterial = new Material(shader);
++                    skyMaterial.SetColor("_SkyTint", new Color(0.46f, 0.62f, 0.8f));
++                    skyMaterial.SetColor("_GroundColor", new Color(0.55f, 0.62f, 0.55f));
++                    skyMaterial.SetFloat("_AtmosphereThickness", 0.95f);
++                    skyMaterial.SetFloat("_Exposure", 1.2f);
++                    skyMaterial.SetFloat("_SunSize", 0.045f);
++                }
++            }
++            if (skyMaterial != null)
++            {
++                RenderSettings.skybox = skyMaterial;
++                MainCamera.clearFlags = CameraClearFlags.Skybox;
++            }
++            else MainCamera.clearFlags = CameraClearFlags.SolidColor;
++        }
++
++        private static float HashNoise(int x, int y, int seed)
++        {
++            unchecked
++            {
++                int h = x * 374761393 + y * 668265263 + seed * 1274126177;
++                h = (h ^ (h >> 13)) * 1274126177;
++                h ^= h >> 16;
++                return (h & 0xFFFFFF) / (float)0x1000000;
++            }
++        }
++
++        // Value noise that repeats seamlessly every `cells` lattice cells (u and v are in 0..1).
++        private static float TilingNoise(float u, float v, int cells, int seed)
++        {
++            float x = u * cells;
++            float y = v * cells;
++            int x0 = Mathf.FloorToInt(x);
++            int y0 = Mathf.FloorToInt(y);
++            float fx = x - x0;
++            float fy = y - y0;
++            fx = fx * fx * (3f - 2f * fx);
++            fy = fy * fy * (3f - 2f * fy);
++            int x1 = (x0 + 1) % cells;
++            int y1 = (y0 + 1) % cells;
++            x0 %= cells;
++            y0 %= cells;
++            float a = HashNoise(x0, y0, seed);
++            float b = HashNoise(x1, y0, seed);
++            float c = HashNoise(x0, y1, seed);
++            float d = HashNoise(x1, y1, seed);
++            return Mathf.Lerp(Mathf.Lerp(a, b, fx), Mathf.Lerp(c, d, fx), fy);
++        }
++
++        private static byte ToByte(float value) => (byte)Mathf.RoundToInt(Mathf.Clamp01(value) * 255f);
++
++        // One shared, seamlessly tiling grass texture: broad mossy patches, fine grain and darker tufts.
++        private static Texture2D GroundTexture()
++        {
++            if (groundTexture != null) return groundTexture;
++            const int size = 256;
++            Color32[] pixels = new Color32[size * size];
++            for (int y = 0; y < size; y++)
++            {
++                for (int x = 0; x < size; x++)
++                {
++                    float u = x / (float)size;
++                    float v = y / (float)size;
++                    float broad = TilingNoise(u, v, 4, 11) * 0.5f + TilingNoise(u, v, 8, 23) * 0.3f + TilingNoise(u, v, 16, 37) * 0.2f;
++                    float fine = TilingNoise(u, v, 64, 53);
++                    float tuft = TilingNoise(u, v, 128, 71);
++                    float brightness = 0.8f + broad * 0.3f + (fine - 0.5f) * 0.1f;
++                    if (tuft > 0.82f) brightness *= 0.86f;
++                    float r = brightness * (0.96f + (TilingNoise(u, v, 6, 83) - 0.5f) * 0.1f);
++                    float b = brightness * (0.94f + (TilingNoise(u, v, 6, 97) - 0.5f) * 0.1f);
++                    pixels[y * size + x] = new Color32(ToByte(r), ToByte(brightness), ToByte(b), 255);
++                }
++            }
++            groundTexture = new Texture2D(size, size, TextureFormat.RGBA32, true);
++            groundTexture.name = "Mosslight grass";
++            groundTexture.wrapMode = TextureWrapMode.Repeat;
++            groundTexture.filterMode = FilterMode.Bilinear;
++            groundTexture.anisoLevel = 4;
++            groundTexture.SetPixels32(pixels);
++            groundTexture.Apply(true, true);
++            return groundTexture;
++        }
++
++        private static Material GroundMat(Color tint)
++        {
++            Color adjusted = new Color(tint.r * 1.07f, tint.g * 1.07f, tint.b * 1.07f, 1f);
++            int key = adjusted.GetHashCode();
++            Material cached;
++            if (GroundMaterialCache.TryGetValue(key, out cached) && cached != null) return cached;
++            Material material = new Material(ColorMat(adjusted));
++            Texture2D texture = GroundTexture();
++            string property = material.HasProperty("_BaseMap") ? "_BaseMap" : material.HasProperty("_MainTex") ? "_MainTex" : null;
++            if (property != null)
++            {
++                material.SetTexture(property, texture);
++                material.SetTextureScale(property, new Vector2(2f, 2f));
++            }
++            GroundMaterialCache[key] = material;
++            return material;
++        }
++
+         private void CreateVillage()
+         {
+             Vector3 center = new Vector3(WorldGenerator.VillageCenter.x, 0, WorldGenerator.VillageCenter.y);
++            // The village lives outside the streamed chunks, but its only floor used to be the chunk ground,
++            // which is destroyed when the player walks away. Residents then fell through the world and were
++            // gone for good. This invisible slab (just below the chunk ground) keeps them standing.
++            GameObject villageBedrock = MakePrimitive(PrimitiveType.Cube, "Hollowglen bedrock", worldRoot, center + new Vector3(0, -0.58f, 0), new Vector3(96f, 1f, 96f), ColorMat(new Color(0.3f, 0.36f, 0.27f)));
++            Renderer bedrockRenderer = villageBedrock.GetComponent<Renderer>();
++            if (bedrockRenderer != null) bedrockRenderer.enabled = false;
+             Material path = ColorMat(new Color(0.53f, 0.47f, 0.34f));
+             Material lantern = ColorMat(new Color(1f, 0.68f, 0.34f), true);
+             GameObject plaza = MakePrimitive(PrimitiveType.Cylinder, "Hollowglen plaza", worldRoot, center + Vector3.up * 0.025f, new Vector3(15f, 0.035f, 15f), ColorMat(new Color(0.58f, 0.56f, 0.42f)));
+@@ -721,6 +972,8 @@ private void CreateVillage()
+                 flame.GetComponent<Collider>().enabled = false;
+             }
+             CreateCastleAndRamparts(center);
++            villageResidents.Clear();
++            villageResidents.AddRange(worldRoot.GetComponentsInChildren<NpcActor>());
+         }
+ 
+         private Vector3[] VillagePatrol(Vector3 center, float radius, float startAngle, int count)
+@@ -1328,6 +1581,9 @@ public static Material ColorMat(Color color, bool emissive = false)
+             Material material = new Material(shader);
+             if (material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", color);
+             if (material.HasProperty("_Color")) material.SetColor("_Color", color);
++            if (material.HasProperty("_Smoothness")) material.SetFloat("_Smoothness", emissive ? 0.4f : 0.16f);
++            if (material.HasProperty("_Metallic")) material.SetFloat("_Metallic", 0f);
++            material.enableInstancing = true;
+             if (emissive)
+             {
+                 material.EnableKeyword("_EMISSION");
+@@ -2422,6 +2678,9 @@ private void CleanupWorld()
+             if (MainCamera != null && worldRoot != null && MainCamera.transform.IsChildOf(worldRoot)) MainCamera.transform.SetParent(null, true);
+             if (worldRoot != null) Destroy(worldRoot.gameObject);
+             streamingChunks.Clear();
++            villageResidents.Clear();
++            discoveredMarkers.Clear();
++            mapMarkerCacheTime = -10f;
+             hasStreamedChunkCenter = false;
+             worldRoot = null; resourceRoot = null; structureRoot = null; projectileRoot = null; portal = null;
+             Player = null; CurrentBoss = null; CurrentVendor = null;
+diff --git a/Assets/Scripts/GameUI.cs b/Assets/Scripts/GameUI.cs
+index 2464869..be58c72 100644
+--- a/Assets/Scripts/GameUI.cs
++++ b/Assets/Scripts/GameUI.cs
+@@ -1,3 +1,4 @@
++using System.Collections.Generic;
+ using UnityEngine;
+ using UnityEngine.InputSystem;
+ 
+@@ -45,6 +46,9 @@ public sealed class GameUI : MonoBehaviour
+         private NpcKind vendorKind;
+         private StationKind stationKind;
+         private bool craftingAtStation;
++        private float mapHalfRange = 110f;
++        private Vector2 mapListScroll;
++        private const float MinimapRange = 55f;
+ 
+         public bool BossShown => boss != null;
+         public bool GameplayInputAllowed => page == "game" && string.IsNullOrEmpty(panel);
+@@ -150,6 +154,7 @@ private void Update()
+             if (kb.cKey.wasPressedThisFrame) TogglePanel("craft");
+             if (kb.kKey.wasPressedThisFrame) TogglePanel("skills");
+             if (kb.gKey.wasPressedThisFrame) TogglePanel("grimoire");
++            if (kb.mKey.wasPressedThisFrame) TogglePanel("map");
+             if (kb.f3Key.wasPressedThisFrame) TogglePanel("dev");
+         }
+ 
+@@ -357,7 +362,7 @@ private void DrawGame()
+                 float resourceWidth = Mathf.Max(100, helpX - 377);
+                 GUI.Label(new Rect(365, 43, resourceWidth, 19), "WOOD " + inventory.timber + "   STONE " + inventory.stone + "   IRON " + inventory.iron, smallStyle);
+                 GUI.Label(new Rect(365, 60, resourceWidth, 17), "CRYSTAL " + inventory.crystal + "   FIBER " + inventory.fiber + "   COINS " + game.Character.coins, smallStyle);
+-                GUI.Label(new Rect(helpX, 15, helpWidth, 22), "I PACK   ·   C CRAFT   ·   K SKILLS   ·   G GRIMOIRE", smallStyle);
++                GUI.Label(new Rect(helpX, 15, helpWidth, 22), "I PACK   ·   C CRAFT   ·   K SKILLS   ·   G GRIMOIRE   ·   M MAP", smallStyle);
+                 GUI.Label(new Rect(helpX, 42, helpWidth, 20), "F gather   ·   E talk   ·   B build   ·   Q spell", smallStyle);
+                 GUI.Label(new Rect(helpX, 60, helpWidth, 16), game.EquippedWeaponLabel + "   ·   " + game.EquippedArmorProtection + "% armor", smallStyle);
+             }
+@@ -393,8 +398,9 @@ private void DrawGame()
+             DrawRect(new Rect(0, Screen.height - 30, Screen.width, 30), new Color(Ink.r, Ink.g, Ink.b, 0.88f));
+             string controls = game.BuildMode
+                 ? "WASD move   ·   T snap   ·   R rotate   ·   Left click place   ·   B cancel"
+-                : "WASD move   ·   Mouse look   ·   Left click attack   ·   Right click / Q spell   ·   Space jump   ·   F gather   ·   E interact   ·   B build   ·   H tonic";
++                : "WASD move   ·   Mouse look   ·   Left click attack   ·   Right click / Q spell   ·   Space jump   ·   F gather   ·   E interact   ·   B build   ·   H tonic   ·   M map";
+             GUI.Label(new Rect(18, Screen.height - 27, Screen.width - 36, 23), controls, smallStyle);
++            DrawMinimap();
+             if (game.IsHurt) DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.76f, 0.15f, 0.11f, 0.15f));
+             if (!string.IsNullOrEmpty(panel)) DrawPanel();
+         }
+@@ -412,7 +418,7 @@ private void DrawCrosshair()
+         private void DrawPanel()
+         {
+             DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.015f, 0.025f, 0.021f, 0.66f));
+-            float width = Mathf.Min(panel == "vendor" ? 610 : 570, Screen.width - 30);
++            float width = Mathf.Min(panel == "vendor" ? 610 : panel == "map" ? 840 : 570, Screen.width - 30);
+             float height = Mathf.Min(Screen.height - 50, panel == "pause" ? 480 : 720);
+             Rect rect = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
+             DrawCard(rect, Panel);
+@@ -427,6 +433,7 @@ private void DrawPanel()
+                 return;
+             }
+             if (panel == "pause") { DrawPauseContents(rect); return; }
++            if (panel == "map") { DrawMapPanel(rect); return; }
+             Rect content = new Rect(rect.x + 22, rect.y + 80, width - 44, height - 102);
+             GUILayout.BeginArea(content);
+             panelScroll = GUILayout.BeginScrollView(panelScroll, false, true);
+@@ -454,6 +461,7 @@ private string PanelTitle()
+                 case "craft": return "CAMP CRAFTING";
+                 case "skills": return "SKILL TREE";
+                 case "grimoire": return "BOUND GRIMOIRE";
++                case "map": return "WORLD MAP";
+                 case "vendor": return "HOLLOWGLEN MARKET";
+                 case "dev": return "DEVELOPER TOOLS";
+                 default: return "PAUSED";
+@@ -939,6 +947,228 @@ private void DrawRect(Rect rect, Color color)
+             GUI.color = previous;
+         }
+ 
++        // ---- Map drawing -----------------------------------------------------------------------
++
++        private static Vector2 MapToLocal(Vector2 world, Vector2 origin, Vector2 centre, float pixelsPerUnit)
++        {
++            return new Vector2(centre.x + (world.x - origin.x) * pixelsPerUnit, centre.y - (world.y - origin.y) * pixelsPerUnit);
++        }
++
++        private static Vector2 ClampToSquare(Vector2 point, Vector2 centre, float halfExtent)
++        {
++            Vector2 offset = point - centre;
++            float scale = Mathf.Max(Mathf.Abs(offset.x), Mathf.Abs(offset.y)) / halfExtent;
++            return scale > 1f ? centre + offset / scale : point;
++        }
++
++        private void DrawLine(Vector2 from, Vector2 to, Color color, float width)
++        {
++            Vector2 d = to - from;
++            float length = d.magnitude;
++            if (length < 1f) return;
++            Matrix4x4 previous = GUI.matrix;
++            GUIUtility.RotateAroundPivot(Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg, from);
++            DrawRect(new Rect(from.x, from.y - width * 0.5f, length, width), color);
++            GUI.matrix = previous;
++        }
++
++        private void DrawDiamond(Vector2 centre, float size, Color color)
++        {
++            Matrix4x4 previous = GUI.matrix;
++            GUIUtility.RotateAroundPivot(45f, centre);
++            DrawRect(new Rect(centre.x - size * 0.5f, centre.y - size * 0.5f, size, size), color);
++            GUI.matrix = previous;
++        }
++
++        private void DrawDisc(Vector2 centre, float radius, Color color)
++        {
++            if (radius < 1f) return;
++            int bands = Mathf.Clamp(Mathf.RoundToInt(radius / 2f), 6, 40);
++            float height = radius * 2f / bands;
++            for (int i = 0; i < bands; i++)
++            {
++                float y = -radius + (i + 0.5f) * height;
++                float half = Mathf.Sqrt(Mathf.Max(0f, radius * radius - y * y));
++                DrawRect(new Rect(centre.x - half, centre.y + y - height * 0.5f, half * 2f, height), color);
++            }
++        }
++
++        private void DrawOutline(Rect rect, Color color)
++        {
++            DrawRect(new Rect(rect.x, rect.y, rect.width, 1), color);
++            DrawRect(new Rect(rect.x, rect.yMax - 1, rect.width, 1), color);
++            DrawRect(new Rect(rect.x, rect.y, 1, rect.height), color);
++            DrawRect(new Rect(rect.xMax - 1, rect.y, 1, rect.height), color);
++        }
++
++        private void DrawMarkerIcon(Vector2 p, MapMarkerKind kind, float size, bool tracked)
++        {
++            Color color = MapUtil.KindColor(kind);
++            Color dark = new Color(0.04f, 0.06f, 0.05f, 0.95f);
++            if (tracked) DrawDiamond(p, size + 9f, new Color(Gold.r, Gold.g, Gold.b, 0.9f));
++            if (kind == MapMarkerKind.Gate || kind == MapMarkerKind.Camp)
++            {
++                DrawDiamond(p, size + 3f, dark);
++                DrawDiamond(p, size, color);
++            }
++            else
++            {
++                DrawRect(new Rect(p.x - (size + 3f) * 0.5f, p.y - (size + 3f) * 0.5f, size + 3f, size + 3f), dark);
++                DrawRect(new Rect(p.x - size * 0.5f, p.y - size * 0.5f, size, size), color);
++            }
++        }
++
++        private static float MarkerSize(MapMarkerKind kind)
++        {
++            switch (kind)
++            {
++                case MapMarkerKind.Village: return 11f;
++                case MapMarkerKind.Gate: return 10f;
++                case MapMarkerKind.Station: return 7f;
++                default: return 8f;
++            }
++        }
++
++        private void DrawPlayerArrow(Vector2 centre, float yaw, float scale)
++        {
++            Matrix4x4 previous = GUI.matrix;
++            GUIUtility.RotateAroundPivot(yaw, centre);
++            DrawRect(new Rect(centre.x - 1.5f * scale, centre.y - 12f * scale, 3f * scale, 12f * scale), Gold);
++            DrawDiamond(centre, 9f * scale, new Color(0.04f, 0.06f, 0.05f, 0.95f));
++            DrawDiamond(centre, 6f * scale, Cream);
++            GUI.matrix = previous;
++        }
++
++        private void DrawMinimap()
++        {
++            if (game.Player == null || game.World == null) return;
++            float size = Mathf.Clamp(Screen.height * 0.21f, 118f, 184f);
++            Rect rect = new Rect(Screen.width - size - 16f, Screen.height - size - 42f, size, size);
++            Color backing = new Color(0.055f, 0.085f, 0.07f, 0.88f);
++            DrawCard(rect, backing);
++
++            Vector2 me = game.PlayerMapPosition;
++            float pixelsPerUnit = size * 0.5f / MinimapRange;
++            Vector2 centre = new Vector2(size * 0.5f, size * 0.5f);
++            float edge = size * 0.5f - 7f;
++            IReadOnlyList<MapMarker> markers = game.MapMarkers;
++            MapMarker tracked = game.TrackedMarker;
++
++            GUI.BeginGroup(rect);
++            DrawDisc(MapToLocal(WorldGenerator.VillageCenter, me, centre, pixelsPerUnit), WorldGenerator.VillageSafeRadius * pixelsPerUnit, new Color(Gold.r, Gold.g, Gold.b, 0.13f));
++            if (tracked != null)
++            {
++                Vector2 target = ClampToSquare(MapToLocal(tracked.position, me, centre, pixelsPerUnit), centre, edge);
++                DrawLine(centre, target, new Color(Gold.r, Gold.g, Gold.b, 0.5f), 1.5f);
++            }
++            for (int i = 0; i < markers.Count; i++)
++            {
++                MapMarker marker = markers[i];
++                Vector2 p = MapToLocal(marker.position, me, centre, pixelsPerUnit);
++                Vector2 clamped = ClampToSquare(p, centre, edge);
++                bool offscreen = (clamped - p).sqrMagnitude > 0.5f;
++                bool isTracked = tracked != null && tracked.id == marker.id;
++                if (offscreen && !isTracked && marker.kind != MapMarkerKind.Village) continue;
++                DrawMarkerIcon(clamped, marker.kind, offscreen ? MarkerSize(marker.kind) - 2f : MarkerSize(marker.kind), isTracked);
++            }
++            DrawPlayerArrow(centre, game.PlayerYaw, 1f);
++            GUI.Label(new Rect(centre.x - 3f, 1f, 16f, 16f), "N", smallStyle);
++            GUI.EndGroup();
++            DrawOutline(rect, new Color(Moss.r, Moss.g, Moss.b, 0.6f));
++
++            float labelWidth = Mathf.Max(size, 270f);
++            Rect labelRect = new Rect(Screen.width - labelWidth - 16f, rect.y - 24f, labelWidth, 21f);
++            DrawCard(labelRect, backing);
++            string text = tracked != null
++                ? tracked.label.ToUpperInvariant() + "   \u00b7   " + Mathf.RoundToInt(Vector2.Distance(me, tracked.position)) + " m   \u00b7   " + MapUtil.Compass(me, tracked.position)
++                : "M   OPEN MAP";
++            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 2f, labelRect.width - 12f, 18f), text, smallStyle);
++        }
++
++        private void DrawMapPanel(Rect card)
++        {
++            Rect content = new Rect(card.x + 22, card.y + 80, card.width - 44, card.height - 102);
++            float mapSize = Mathf.Min(content.height, content.width * 0.62f);
++            Rect mapRect = new Rect(content.x, content.y, mapSize, mapSize);
++            Rect listRect = new Rect(mapRect.xMax + 16f, content.y, content.width - mapSize - 16f, content.height);
++            Vector2 me = game.PlayerMapPosition;
++            IReadOnlyList<MapMarker> markers = game.MapMarkers;
++            MapMarker tracked = game.TrackedMarker;
++
++            Event current = Event.current;
++            if (current.type == EventType.ScrollWheel && mapRect.Contains(current.mousePosition))
++            {
++                mapHalfRange = Mathf.Clamp(mapHalfRange * (current.delta.y > 0f ? 1.18f : 0.85f), 30f, 700f);
++                current.Use();
++            }
++
++            DrawCard(mapRect, new Color(0.055f, 0.085f, 0.07f, 1f));
++            float pixelsPerUnit = mapSize * 0.5f / mapHalfRange;
++            Vector2 centre = new Vector2(mapSize * 0.5f, mapSize * 0.5f);
++            float edge = mapSize * 0.5f - 6f;
++            float step = mapHalfRange > 260f ? 100f : mapHalfRange > 90f ? 50f : 20f;
++
++            GUI.BeginGroup(mapRect);
++            int firstX = Mathf.CeilToInt((me.x - mapHalfRange) / step);
++            int lastX = Mathf.FloorToInt((me.x + mapHalfRange) / step);
++            for (int i = firstX; i <= lastX; i++)
++                DrawRect(new Rect(centre.x + (i * step - me.x) * pixelsPerUnit, 0, 1, mapSize), new Color(1, 1, 1, i == 0 ? 0.13f : 0.045f));
++            int firstZ = Mathf.CeilToInt((me.y - mapHalfRange) / step);
++            int lastZ = Mathf.FloorToInt((me.y + mapHalfRange) / step);
++            for (int i = firstZ; i <= lastZ; i++)
++                DrawRect(new Rect(0, centre.y - (i * step - me.y) * pixelsPerUnit, mapSize, 1), new Color(1, 1, 1, i == 0 ? 0.13f : 0.045f));
++
++            DrawDisc(MapToLocal(WorldGenerator.VillageCenter, me, centre, pixelsPerUnit), WorldGenerator.VillageSafeRadius * pixelsPerUnit, new Color(Gold.r, Gold.g, Gold.b, 0.13f));
++            if (tracked != null)
++                DrawLine(centre, ClampToSquare(MapToLocal(tracked.position, me, centre, pixelsPerUnit), centre, edge), new Color(Gold.r, Gold.g, Gold.b, 0.6f), 2f);
++
++            for (int i = 0; i < markers.Count; i++)
++            {
++                MapMarker marker = markers[i];
++                Vector2 p = MapToLocal(marker.position, me, centre, pixelsPerUnit);
++                if (p.x < -8f || p.x > mapSize + 8f || p.y < -8f || p.y > mapSize + 8f) continue;
++                bool isTracked = tracked != null && tracked.id == marker.id;
++                DrawMarkerIcon(p, marker.kind, MarkerSize(marker.kind) + 2f, isTracked);
++                GUI.Label(new Rect(p.x + 10f, p.y - 8f, 170f, 18f), marker.label, smallStyle);
++                if (GUI.Button(new Rect(p.x - 11f, p.y - 11f, 22f, 22f), GUIContent.none, GUIStyle.none)) game.ToggleTrackedMarker(marker);
++            }
++
++            DrawPlayerArrow(centre, game.PlayerYaw, 1.3f);
++            GUI.Label(new Rect(centre.x - 4f, 3f, 18f, 18f), "N", headingStyle);
++            GUI.Label(new Rect(8f, mapSize - 22f, mapSize - 16f, 18f), "Grid " + Mathf.RoundToInt(step) + " m   \u00b7   scroll or +/- to zoom", smallStyle);
++            GUI.EndGroup();
++            DrawOutline(mapRect, new Color(Moss.r, Moss.g, Moss.b, 0.6f));
++
++            GUILayout.BeginArea(listRect);
++            GUILayout.BeginHorizontal();
++            GUILayout.Label("PLACES", headingStyle);
++            GUILayout.FlexibleSpace();
++            if (GUILayout.Button("-", buttonStyle, GUILayout.Width(36), GUILayout.Height(30))) mapHalfRange = Mathf.Clamp(mapHalfRange * 1.35f, 30f, 700f);
++            if (GUILayout.Button("+", buttonStyle, GUILayout.Width(36), GUILayout.Height(30))) mapHalfRange = Mathf.Clamp(mapHalfRange * 0.74f, 30f, 700f);
++            GUILayout.EndHorizontal();
++            GUILayout.Label("Click a place on the map, or press TRACK, to follow it on your minimap.", smallStyle);
++            GUILayout.Space(6);
++            mapListScroll = GUILayout.BeginScrollView(mapListScroll, false, true);
++            List<MapMarker> sorted = new List<MapMarker>(markers);
++            sorted.Sort((a, b) => Vector2.Distance(me, a.position).CompareTo(Vector2.Distance(me, b.position)));
++            for (int i = 0; i < sorted.Count; i++)
++            {
++                MapMarker marker = sorted[i];
++                bool isTracked = tracked != null && tracked.id == marker.id;
++                GUILayout.BeginHorizontal();
++                GUILayout.BeginVertical();
++                GUILayout.Label("<color=#" + ColorUtility.ToHtmlStringRGB(MapUtil.KindColor(marker.kind)) + ">" + marker.label + "</color>", bodyStyle);
++                GUILayout.Label(MapUtil.KindName(marker.kind) + "   \u00b7   " + Mathf.RoundToInt(Vector2.Distance(me, marker.position)) + " m   \u00b7   " + MapUtil.Compass(me, marker.position), smallStyle);
++                GUILayout.EndVertical();
++                if (GUILayout.Button(isTracked ? "TRACKING" : "TRACK", isTracked ? primaryStyle : buttonStyle, GUILayout.Width(88), GUILayout.Height(34)))
++                    game.ToggleTrackedMarker(marker);
++                GUILayout.EndHorizontal();
++                GUILayout.Space(6);
++            }
++            GUILayout.EndScrollView();
++            GUILayout.EndArea();
++        }
++
+         public bool BlocksWorldInput(Vector2 screenPosition) => !GameplayInputAllowed;
+     }
+ }
+diff --git a/Assets/Scripts/GraphicsPolish.cs b/Assets/Scripts/GraphicsPolish.cs
+new file mode 100644
+index 0000000..48f8aa1
+--- /dev/null
++++ b/Assets/Scripts/GraphicsPolish.cs
+@@ -0,0 +1,78 @@
++using UnityEngine;
++using UnityEngine.Rendering;
++using UnityEngine.Rendering.Universal;
++
++namespace MosslightFrontier
++{
++    /// <summary>
++    /// Adds a global post-processing volume (soft bloom for lanterns, runes and spell effects, gentle colour
++    /// grading, a light vignette) and turns on anti-aliasing for the main camera.
++    ///
++    /// This file is fully self-contained: nothing else references it, so deleting it simply removes the
++    /// effect. The numbers below are the tuning knobs.
++    /// </summary>
++    public sealed class GraphicsPolish : MonoBehaviour
++    {
++        // ---- Tuning ----
++        private const float BloomThreshold = 0.95f;
++        private const float BloomIntensity = 0.55f;
++        private const float BloomScatter = 0.65f;
++        private const float VignetteIntensity = 0.2f;
++        private const float Contrast = 8f;
++        private const float Saturation = 10f;
++        private const float WarmTemperature = 6f;
++
++        private bool cameraConfigured;
++
++        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
++        private static void Install()
++        {
++            if (FindAnyObjectByType<GraphicsPolish>() != null) return;
++            if (!(GraphicsSettings.currentRenderPipeline is UniversalRenderPipelineAsset)) return;
++            GameObject host = new GameObject("Mosslight Graphics Polish");
++            DontDestroyOnLoad(host);
++            host.AddComponent<GraphicsPolish>();
++        }
++
++        private void Start()
++        {
++            VolumeProfile profile = ScriptableObject.CreateInstance<VolumeProfile>();
++
++            Bloom bloom = profile.Add<Bloom>(true);
++            bloom.threshold.Override(BloomThreshold);
++            bloom.intensity.Override(BloomIntensity);
++            bloom.scatter.Override(BloomScatter);
++
++            Vignette vignette = profile.Add<Vignette>(true);
++            vignette.intensity.Override(VignetteIntensity);
++            vignette.smoothness.Override(0.5f);
++
++            ColorAdjustments color = profile.Add<ColorAdjustments>(true);
++            color.contrast.Override(Contrast);
++            color.saturation.Override(Saturation);
++
++            WhiteBalance balance = profile.Add<WhiteBalance>(true);
++            balance.temperature.Override(WarmTemperature);
++
++            Tonemapping tonemapping = profile.Add<Tonemapping>(true);
++            tonemapping.mode.Override(TonemappingMode.Neutral);
++
++            Volume volume = gameObject.AddComponent<Volume>();
++            volume.isGlobal = true;
++            volume.priority = 50f;
++            volume.sharedProfile = profile;
++        }
++
++        private void Update()
++        {
++            if (cameraConfigured) { enabled = false; return; }
++            Camera camera = Camera.main;
++            if (camera == null) return;
++            UniversalAdditionalCameraData data = camera.GetUniversalAdditionalCameraData();
++            data.renderPostProcessing = true;
++            data.antialiasing = AntialiasingMode.SubpixelMorphologicalAntiAliasing;
++            data.antialiasingQuality = AntialiasingQuality.High;
++            cameraConfigured = true;
++        }
++    }
++}
+diff --git a/Assets/Scripts/SaveData.cs b/Assets/Scripts/SaveData.cs
+index acf42cc..f003df7 100644
+--- a/Assets/Scripts/SaveData.cs
++++ b/Assets/Scripts/SaveData.cs
+@@ -68,6 +68,8 @@ public sealed class WorldVisitData
+         public string worldId;
+         public float x;
+         public float z;
++        // Places the player has discovered in this world (serialized MapMarker strings).
++        public List<string> mapMarkers = new List<string>();
+     }
+ 
+     [Serializable]
+diff --git a/Assets/Scripts/WorldActors.cs b/Assets/Scripts/WorldActors.cs
+index 51bd55e..306e5b3 100644
+--- a/Assets/Scripts/WorldActors.cs
++++ b/Assets/Scripts/WorldActors.cs
+@@ -327,6 +327,7 @@ public sealed class NpcActor : MonoBehaviour
+         private float blockedTimer;
+         private int routineOrder;
+         private NpcActor talkingTo;
++        private Vector3 homePosition;
+         private Transform leftLeg;
+         private Transform rightLeg;
+         private Transform leftArm;
+@@ -337,6 +338,7 @@ public void Initialize(GameManager owner, string name, NpcKind npcKind)
+             game = owner;
+             displayName = name;
+             kind = npcKind;
++            homePosition = transform.position;
+             routineOrder = ++nextRoutineOrder;
+             GameObject text = new GameObject("Nameplate");
+             text.transform.SetParent(transform, false);
+@@ -384,9 +386,26 @@ public void SetLimbRig(Transform legA, Transform legB, Transform armA, Transform
+             rightArm = armB;
+         }
+ 
++        /// <summary>True if the NPC has dropped out of the world (e.g. the ground chunk under it was unloaded).</summary>
++        public bool HasFallen => transform.position.y < -4f;
++
++        /// <summary>Puts the NPC back where it was created and restarts its routine.</summary>
++        public void ReturnHome()
++        {
++            if (controller != null) controller.enabled = false;
++            transform.position = homePosition;
++            verticalVelocity = 0f;
++            routeIndex = 0;
++            blockedTimer = 0f;
++            pauseTimer = UnityEngine.Random.Range(0.5f, 2f);
++            if (talkingTo != null) EndConversation();
++            if (controller != null) controller.enabled = true;
++        }
++
+         private void Update()
+         {
+             if (game == null || controller == null) return;
++            if (HasFallen) ReturnHome();
+             ApplyGravity();
+             if (talkingTo != null)
+             {
+diff --git a/Assets/Scripts/WorldMap.cs b/Assets/Scripts/WorldMap.cs
+new file mode 100644
+index 0000000..02c5579
+--- /dev/null
++++ b/Assets/Scripts/WorldMap.cs
+@@ -0,0 +1,77 @@
++using System.Globalization;
++using UnityEngine;
++
++namespace MosslightFrontier
++{
++    public enum MapMarkerKind { Village, Gate, Hamlet, Camp, Station }
++
++    /// <summary>A place shown on the minimap and the full world map. Positions are world X / Z.</summary>
++    public sealed class MapMarker
++    {
++        public string id;
++        public MapMarkerKind kind;
++        public string label;
++        public Vector2 position;
++
++        public string Serialize()
++        {
++            return (int)kind + "|" +
++                   position.x.ToString("0.0", CultureInfo.InvariantCulture) + "|" +
++                   position.y.ToString("0.0", CultureInfo.InvariantCulture) + "|" +
++                   id + "|" + label;
++        }
++
++        public static MapMarker Parse(string text)
++        {
++            if (string.IsNullOrEmpty(text)) return null;
++            string[] parts = text.Split(new[] { '|' }, 5);
++            if (parts.Length < 5) return null;
++            int kindValue;
++            float x, z;
++            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out kindValue)) return null;
++            if (!float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out x)) return null;
++            if (!float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out z)) return null;
++            if (kindValue < 0 || kindValue > (int)MapMarkerKind.Station) return null;
++            return new MapMarker { kind = (MapMarkerKind)kindValue, position = new Vector2(x, z), id = parts[3], label = parts[4] };
++        }
++    }
++
++    public static class MapUtil
++    {
++        private static readonly string[] CompassNames = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
++
++        /// <summary>Compass direction from one world X/Z point to another (+Z is north, +X is east).</summary>
++        public static string Compass(Vector2 from, Vector2 to)
++        {
++            Vector2 d = to - from;
++            if (d.sqrMagnitude < 1f) return "HERE";
++            float angle = Mathf.Atan2(d.x, d.y) * Mathf.Rad2Deg;
++            if (angle < 0f) angle += 360f;
++            return CompassNames[Mathf.RoundToInt(angle / 45f) % 8];
++        }
++
++        public static Color KindColor(MapMarkerKind kind)
++        {
++            switch (kind)
++            {
++                case MapMarkerKind.Village: return new Color(0.95f, 0.76f, 0.38f);
++                case MapMarkerKind.Gate: return new Color(0.3f, 0.9f, 0.8f);
++                case MapMarkerKind.Hamlet: return new Color(0.88f, 0.84f, 0.7f);
++                case MapMarkerKind.Camp: return new Color(0.93f, 0.5f, 0.3f);
++                default: return new Color(0.5f, 0.7f, 0.95f);
++            }
++        }
++
++        public static string KindName(MapMarkerKind kind)
++        {
++            switch (kind)
++            {
++                case MapMarkerKind.Village: return "Village";
++                case MapMarkerKind.Gate: return "Gate";
++                case MapMarkerKind.Hamlet: return "Hamlet";
++                case MapMarkerKind.Camp: return "Camp";
++                default: return "Your station";
++            }
++        }
++    }
++}

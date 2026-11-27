@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
@@ -45,6 +46,9 @@ namespace MosslightFrontier
         private NpcKind vendorKind;
         private StationKind stationKind;
         private bool craftingAtStation;
+        private float mapHalfRange = 110f;
+        private Vector2 mapListScroll;
+        private const float MinimapRange = 55f;
 
         public bool BossShown => boss != null;
         public bool GameplayInputAllowed => page == "game" && string.IsNullOrEmpty(panel);
@@ -150,6 +154,7 @@ namespace MosslightFrontier
             if (kb.cKey.wasPressedThisFrame) TogglePanel("craft");
             if (kb.kKey.wasPressedThisFrame) TogglePanel("skills");
             if (kb.gKey.wasPressedThisFrame) TogglePanel("grimoire");
+            if (kb.mKey.wasPressedThisFrame) TogglePanel("map");
             if (kb.f3Key.wasPressedThisFrame) TogglePanel("dev");
         }
 
@@ -357,7 +362,7 @@ namespace MosslightFrontier
                 float resourceWidth = Mathf.Max(100, helpX - 377);
                 GUI.Label(new Rect(365, 43, resourceWidth, 19), "WOOD " + inventory.timber + "   STONE " + inventory.stone + "   IRON " + inventory.iron, smallStyle);
                 GUI.Label(new Rect(365, 60, resourceWidth, 17), "CRYSTAL " + inventory.crystal + "   FIBER " + inventory.fiber + "   COINS " + game.Character.coins, smallStyle);
-                GUI.Label(new Rect(helpX, 15, helpWidth, 22), "I PACK   ·   C CRAFT   ·   K SKILLS   ·   G GRIMOIRE", smallStyle);
+                GUI.Label(new Rect(helpX, 15, helpWidth, 22), "I PACK   ·   C CRAFT   ·   K SKILLS   ·   G GRIMOIRE   ·   M MAP", smallStyle);
                 GUI.Label(new Rect(helpX, 42, helpWidth, 20), "F gather   ·   E talk   ·   B build   ·   Q spell", smallStyle);
                 GUI.Label(new Rect(helpX, 60, helpWidth, 16), game.EquippedWeaponLabel + "   ·   " + game.EquippedArmorProtection + "% armor", smallStyle);
             }
@@ -393,8 +398,9 @@ namespace MosslightFrontier
             DrawRect(new Rect(0, Screen.height - 30, Screen.width, 30), new Color(Ink.r, Ink.g, Ink.b, 0.88f));
             string controls = game.BuildMode
                 ? "WASD move   ·   T snap   ·   R rotate   ·   Left click place   ·   B cancel"
-                : "WASD move   ·   Mouse look   ·   Left click attack   ·   Right click / Q spell   ·   Space jump   ·   F gather   ·   E interact   ·   B build   ·   H tonic";
+                : "WASD move   ·   Mouse look   ·   Left click attack   ·   Right click / Q spell   ·   Space jump   ·   F gather   ·   E interact   ·   B build   ·   H tonic   ·   M map";
             GUI.Label(new Rect(18, Screen.height - 27, Screen.width - 36, 23), controls, smallStyle);
+            DrawMinimap();
             if (game.IsHurt) DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.76f, 0.15f, 0.11f, 0.15f));
             if (!string.IsNullOrEmpty(panel)) DrawPanel();
         }
@@ -412,7 +418,7 @@ namespace MosslightFrontier
         private void DrawPanel()
         {
             DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.015f, 0.025f, 0.021f, 0.66f));
-            float width = Mathf.Min(panel == "vendor" ? 610 : 570, Screen.width - 30);
+            float width = Mathf.Min(panel == "vendor" ? 610 : panel == "map" ? 840 : 570, Screen.width - 30);
             float height = Mathf.Min(Screen.height - 50, panel == "pause" ? 480 : 720);
             Rect rect = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             DrawCard(rect, Panel);
@@ -427,6 +433,7 @@ namespace MosslightFrontier
                 return;
             }
             if (panel == "pause") { DrawPauseContents(rect); return; }
+            if (panel == "map") { DrawMapPanel(rect); return; }
             Rect content = new Rect(rect.x + 22, rect.y + 80, width - 44, height - 102);
             GUILayout.BeginArea(content);
             panelScroll = GUILayout.BeginScrollView(panelScroll, false, true);
@@ -454,6 +461,7 @@ namespace MosslightFrontier
                 case "craft": return "CAMP CRAFTING";
                 case "skills": return "SKILL TREE";
                 case "grimoire": return "BOUND GRIMOIRE";
+                case "map": return "WORLD MAP";
                 case "vendor": return "HOLLOWGLEN MARKET";
                 case "dev": return "DEVELOPER TOOLS";
                 default: return "PAUSED";
@@ -937,6 +945,228 @@ namespace MosslightFrontier
             GUI.color = color;
             GUI.DrawTexture(rect, pixel);
             GUI.color = previous;
+        }
+
+        // ---- Map drawing -----------------------------------------------------------------------
+
+        private static Vector2 MapToLocal(Vector2 world, Vector2 origin, Vector2 centre, float pixelsPerUnit)
+        {
+            return new Vector2(centre.x + (world.x - origin.x) * pixelsPerUnit, centre.y - (world.y - origin.y) * pixelsPerUnit);
+        }
+
+        private static Vector2 ClampToSquare(Vector2 point, Vector2 centre, float halfExtent)
+        {
+            Vector2 offset = point - centre;
+            float scale = Mathf.Max(Mathf.Abs(offset.x), Mathf.Abs(offset.y)) / halfExtent;
+            return scale > 1f ? centre + offset / scale : point;
+        }
+
+        private void DrawLine(Vector2 from, Vector2 to, Color color, float width)
+        {
+            Vector2 d = to - from;
+            float length = d.magnitude;
+            if (length < 1f) return;
+            Matrix4x4 previous = GUI.matrix;
+            GUIUtility.RotateAroundPivot(Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg, from);
+            DrawRect(new Rect(from.x, from.y - width * 0.5f, length, width), color);
+            GUI.matrix = previous;
+        }
+
+        private void DrawDiamond(Vector2 centre, float size, Color color)
+        {
+            Matrix4x4 previous = GUI.matrix;
+            GUIUtility.RotateAroundPivot(45f, centre);
+            DrawRect(new Rect(centre.x - size * 0.5f, centre.y - size * 0.5f, size, size), color);
+            GUI.matrix = previous;
+        }
+
+        private void DrawDisc(Vector2 centre, float radius, Color color)
+        {
+            if (radius < 1f) return;
+            int bands = Mathf.Clamp(Mathf.RoundToInt(radius / 2f), 6, 40);
+            float height = radius * 2f / bands;
+            for (int i = 0; i < bands; i++)
+            {
+                float y = -radius + (i + 0.5f) * height;
+                float half = Mathf.Sqrt(Mathf.Max(0f, radius * radius - y * y));
+                DrawRect(new Rect(centre.x - half, centre.y + y - height * 0.5f, half * 2f, height), color);
+            }
+        }
+
+        private void DrawOutline(Rect rect, Color color)
+        {
+            DrawRect(new Rect(rect.x, rect.y, rect.width, 1), color);
+            DrawRect(new Rect(rect.x, rect.yMax - 1, rect.width, 1), color);
+            DrawRect(new Rect(rect.x, rect.y, 1, rect.height), color);
+            DrawRect(new Rect(rect.xMax - 1, rect.y, 1, rect.height), color);
+        }
+
+        private void DrawMarkerIcon(Vector2 p, MapMarkerKind kind, float size, bool tracked)
+        {
+            Color color = MapUtil.KindColor(kind);
+            Color dark = new Color(0.04f, 0.06f, 0.05f, 0.95f);
+            if (tracked) DrawDiamond(p, size + 9f, new Color(Gold.r, Gold.g, Gold.b, 0.9f));
+            if (kind == MapMarkerKind.Gate || kind == MapMarkerKind.Camp)
+            {
+                DrawDiamond(p, size + 3f, dark);
+                DrawDiamond(p, size, color);
+            }
+            else
+            {
+                DrawRect(new Rect(p.x - (size + 3f) * 0.5f, p.y - (size + 3f) * 0.5f, size + 3f, size + 3f), dark);
+                DrawRect(new Rect(p.x - size * 0.5f, p.y - size * 0.5f, size, size), color);
+            }
+        }
+
+        private static float MarkerSize(MapMarkerKind kind)
+        {
+            switch (kind)
+            {
+                case MapMarkerKind.Village: return 11f;
+                case MapMarkerKind.Gate: return 10f;
+                case MapMarkerKind.Station: return 7f;
+                default: return 8f;
+            }
+        }
+
+        private void DrawPlayerArrow(Vector2 centre, float yaw, float scale)
+        {
+            Matrix4x4 previous = GUI.matrix;
+            GUIUtility.RotateAroundPivot(yaw, centre);
+            DrawRect(new Rect(centre.x - 1.5f * scale, centre.y - 12f * scale, 3f * scale, 12f * scale), Gold);
+            DrawDiamond(centre, 9f * scale, new Color(0.04f, 0.06f, 0.05f, 0.95f));
+            DrawDiamond(centre, 6f * scale, Cream);
+            GUI.matrix = previous;
+        }
+
+        private void DrawMinimap()
+        {
+            if (game.Player == null || game.World == null) return;
+            float size = Mathf.Clamp(Screen.height * 0.21f, 118f, 184f);
+            Rect rect = new Rect(Screen.width - size - 16f, Screen.height - size - 42f, size, size);
+            Color backing = new Color(0.055f, 0.085f, 0.07f, 0.88f);
+            DrawCard(rect, backing);
+
+            Vector2 me = game.PlayerMapPosition;
+            float pixelsPerUnit = size * 0.5f / MinimapRange;
+            Vector2 centre = new Vector2(size * 0.5f, size * 0.5f);
+            float edge = size * 0.5f - 7f;
+            IReadOnlyList<MapMarker> markers = game.MapMarkers;
+            MapMarker tracked = game.TrackedMarker;
+
+            GUI.BeginGroup(rect);
+            DrawDisc(MapToLocal(WorldGenerator.VillageCenter, me, centre, pixelsPerUnit), WorldGenerator.VillageSafeRadius * pixelsPerUnit, new Color(Gold.r, Gold.g, Gold.b, 0.13f));
+            if (tracked != null)
+            {
+                Vector2 target = ClampToSquare(MapToLocal(tracked.position, me, centre, pixelsPerUnit), centre, edge);
+                DrawLine(centre, target, new Color(Gold.r, Gold.g, Gold.b, 0.5f), 1.5f);
+            }
+            for (int i = 0; i < markers.Count; i++)
+            {
+                MapMarker marker = markers[i];
+                Vector2 p = MapToLocal(marker.position, me, centre, pixelsPerUnit);
+                Vector2 clamped = ClampToSquare(p, centre, edge);
+                bool offscreen = (clamped - p).sqrMagnitude > 0.5f;
+                bool isTracked = tracked != null && tracked.id == marker.id;
+                if (offscreen && !isTracked && marker.kind != MapMarkerKind.Village) continue;
+                DrawMarkerIcon(clamped, marker.kind, offscreen ? MarkerSize(marker.kind) - 2f : MarkerSize(marker.kind), isTracked);
+            }
+            DrawPlayerArrow(centre, game.PlayerYaw, 1f);
+            GUI.Label(new Rect(centre.x - 3f, 1f, 16f, 16f), "N", smallStyle);
+            GUI.EndGroup();
+            DrawOutline(rect, new Color(Moss.r, Moss.g, Moss.b, 0.6f));
+
+            float labelWidth = Mathf.Max(size, 270f);
+            Rect labelRect = new Rect(Screen.width - labelWidth - 16f, rect.y - 24f, labelWidth, 21f);
+            DrawCard(labelRect, backing);
+            string text = tracked != null
+                ? tracked.label.ToUpperInvariant() + "   \u00b7   " + Mathf.RoundToInt(Vector2.Distance(me, tracked.position)) + " m   \u00b7   " + MapUtil.Compass(me, tracked.position)
+                : "M   OPEN MAP";
+            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 2f, labelRect.width - 12f, 18f), text, smallStyle);
+        }
+
+        private void DrawMapPanel(Rect card)
+        {
+            Rect content = new Rect(card.x + 22, card.y + 80, card.width - 44, card.height - 102);
+            float mapSize = Mathf.Min(content.height, content.width * 0.62f);
+            Rect mapRect = new Rect(content.x, content.y, mapSize, mapSize);
+            Rect listRect = new Rect(mapRect.xMax + 16f, content.y, content.width - mapSize - 16f, content.height);
+            Vector2 me = game.PlayerMapPosition;
+            IReadOnlyList<MapMarker> markers = game.MapMarkers;
+            MapMarker tracked = game.TrackedMarker;
+
+            Event current = Event.current;
+            if (current.type == EventType.ScrollWheel && mapRect.Contains(current.mousePosition))
+            {
+                mapHalfRange = Mathf.Clamp(mapHalfRange * (current.delta.y > 0f ? 1.18f : 0.85f), 30f, 700f);
+                current.Use();
+            }
+
+            DrawCard(mapRect, new Color(0.055f, 0.085f, 0.07f, 1f));
+            float pixelsPerUnit = mapSize * 0.5f / mapHalfRange;
+            Vector2 centre = new Vector2(mapSize * 0.5f, mapSize * 0.5f);
+            float edge = mapSize * 0.5f - 6f;
+            float step = mapHalfRange > 260f ? 100f : mapHalfRange > 90f ? 50f : 20f;
+
+            GUI.BeginGroup(mapRect);
+            int firstX = Mathf.CeilToInt((me.x - mapHalfRange) / step);
+            int lastX = Mathf.FloorToInt((me.x + mapHalfRange) / step);
+            for (int i = firstX; i <= lastX; i++)
+                DrawRect(new Rect(centre.x + (i * step - me.x) * pixelsPerUnit, 0, 1, mapSize), new Color(1, 1, 1, i == 0 ? 0.13f : 0.045f));
+            int firstZ = Mathf.CeilToInt((me.y - mapHalfRange) / step);
+            int lastZ = Mathf.FloorToInt((me.y + mapHalfRange) / step);
+            for (int i = firstZ; i <= lastZ; i++)
+                DrawRect(new Rect(0, centre.y - (i * step - me.y) * pixelsPerUnit, mapSize, 1), new Color(1, 1, 1, i == 0 ? 0.13f : 0.045f));
+
+            DrawDisc(MapToLocal(WorldGenerator.VillageCenter, me, centre, pixelsPerUnit), WorldGenerator.VillageSafeRadius * pixelsPerUnit, new Color(Gold.r, Gold.g, Gold.b, 0.13f));
+            if (tracked != null)
+                DrawLine(centre, ClampToSquare(MapToLocal(tracked.position, me, centre, pixelsPerUnit), centre, edge), new Color(Gold.r, Gold.g, Gold.b, 0.6f), 2f);
+
+            for (int i = 0; i < markers.Count; i++)
+            {
+                MapMarker marker = markers[i];
+                Vector2 p = MapToLocal(marker.position, me, centre, pixelsPerUnit);
+                if (p.x < -8f || p.x > mapSize + 8f || p.y < -8f || p.y > mapSize + 8f) continue;
+                bool isTracked = tracked != null && tracked.id == marker.id;
+                DrawMarkerIcon(p, marker.kind, MarkerSize(marker.kind) + 2f, isTracked);
+                GUI.Label(new Rect(p.x + 10f, p.y - 8f, 170f, 18f), marker.label, smallStyle);
+                if (GUI.Button(new Rect(p.x - 11f, p.y - 11f, 22f, 22f), GUIContent.none, GUIStyle.none)) game.ToggleTrackedMarker(marker);
+            }
+
+            DrawPlayerArrow(centre, game.PlayerYaw, 1.3f);
+            GUI.Label(new Rect(centre.x - 4f, 3f, 18f, 18f), "N", headingStyle);
+            GUI.Label(new Rect(8f, mapSize - 22f, mapSize - 16f, 18f), "Grid " + Mathf.RoundToInt(step) + " m   \u00b7   scroll or +/- to zoom", smallStyle);
+            GUI.EndGroup();
+            DrawOutline(mapRect, new Color(Moss.r, Moss.g, Moss.b, 0.6f));
+
+            GUILayout.BeginArea(listRect);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("PLACES", headingStyle);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("-", buttonStyle, GUILayout.Width(36), GUILayout.Height(30))) mapHalfRange = Mathf.Clamp(mapHalfRange * 1.35f, 30f, 700f);
+            if (GUILayout.Button("+", buttonStyle, GUILayout.Width(36), GUILayout.Height(30))) mapHalfRange = Mathf.Clamp(mapHalfRange * 0.74f, 30f, 700f);
+            GUILayout.EndHorizontal();
+            GUILayout.Label("Click a place on the map, or press TRACK, to follow it on your minimap.", smallStyle);
+            GUILayout.Space(6);
+            mapListScroll = GUILayout.BeginScrollView(mapListScroll, false, true);
+            List<MapMarker> sorted = new List<MapMarker>(markers);
+            sorted.Sort((a, b) => Vector2.Distance(me, a.position).CompareTo(Vector2.Distance(me, b.position)));
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                MapMarker marker = sorted[i];
+                bool isTracked = tracked != null && tracked.id == marker.id;
+                GUILayout.BeginHorizontal();
+                GUILayout.BeginVertical();
+                GUILayout.Label("<color=#" + ColorUtility.ToHtmlStringRGB(MapUtil.KindColor(marker.kind)) + ">" + marker.label + "</color>", bodyStyle);
+                GUILayout.Label(MapUtil.KindName(marker.kind) + "   \u00b7   " + Mathf.RoundToInt(Vector2.Distance(me, marker.position)) + " m   \u00b7   " + MapUtil.Compass(me, marker.position), smallStyle);
+                GUILayout.EndVertical();
+                if (GUILayout.Button(isTracked ? "TRACKING" : "TRACK", isTracked ? primaryStyle : buttonStyle, GUILayout.Width(88), GUILayout.Height(34)))
+                    game.ToggleTrackedMarker(marker);
+                GUILayout.EndHorizontal();
+                GUILayout.Space(6);
+            }
+            GUILayout.EndScrollView();
+            GUILayout.EndArea();
         }
 
         public bool BlocksWorldInput(Vector2 screenPosition) => !GameplayInputAllowed;

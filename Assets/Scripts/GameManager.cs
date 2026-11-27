@@ -55,6 +55,15 @@ namespace MosslightFrontier
         private Renderer buildGhostRenderer;
         private GameObject portal;
         private Vector3 portalPosition = new Vector3(0, 0, 25f);
+        private readonly List<NpcActor> villageResidents = new List<NpcActor>();
+        private float residentCheckTimer;
+        private readonly Dictionary<string, MapMarker> discoveredMarkers = new Dictionary<string, MapMarker>();
+        private readonly List<MapMarker> mapMarkerCache = new List<MapMarker>();
+        private float mapMarkerCacheTime = -10f;
+        private static Material skyMaterial;
+        private static Texture2D groundTexture;
+        private static readonly Dictionary<int, Material> GroundMaterialCache = new Dictionary<int, Material>();
+        public string TrackedMarkerId { get; private set; } = "village";
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void Bootstrap()
@@ -90,12 +99,16 @@ namespace MosslightFrontier
 
         private void SetupLighting()
         {
-            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat;
-            RenderSettings.ambientLight = new Color(0.52f, 0.58f, 0.49f);
+            // Tri-light ambient gives shaded sides a cool sky tint and a warm bounce from the ground,
+            // which reads far better than one flat colour.
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
+            RenderSettings.ambientSkyColor = new Color(0.56f, 0.66f, 0.78f);
+            RenderSettings.ambientEquatorColor = new Color(0.47f, 0.54f, 0.43f);
+            RenderSettings.ambientGroundColor = new Color(0.25f, 0.25f, 0.18f);
             RenderSettings.fog = true;
-            RenderSettings.fogColor = new Color(0.55f, 0.61f, 0.51f);
+            RenderSettings.fogColor = new Color(0.62f, 0.72f, 0.74f);
             RenderSettings.fogMode = FogMode.ExponentialSquared;
-            RenderSettings.fogDensity = 0.0046f;
+            RenderSettings.fogDensity = 0.0042f;
             Light light = FindAnyObjectByType<Light>();
             if (light == null)
             {
@@ -103,9 +116,12 @@ namespace MosslightFrontier
                 light = sun.AddComponent<Light>();
                 light.type = LightType.Directional;
             }
-            light.color = new Color(1f, 0.91f, 0.73f);
-            light.intensity = 1.35f;
+            light.color = new Color(1f, 0.9f, 0.72f);
+            light.intensity = 1.3f;
+            light.shadows = LightShadows.Soft;
+            light.shadowStrength = 0.85f;
             light.transform.rotation = Quaternion.Euler(48, -28, 0);
+            RenderSettings.sun = light;
         }
 
         private void Update()
@@ -151,6 +167,7 @@ namespace MosslightFrontier
             Player.Move(move, MovementSpeed, kb != null && gameplayInput && kb.spaceKey.wasPressedThisFrame,
                 kb != null && gameplayInput && kb.spaceKey.isPressed, kb != null && gameplayInput && kb.leftCtrlKey.isPressed);
             UpdateWorldStreaming(Player.transform.position);
+            UpdateVillageResidents();
 
             Vector3 cursorWorld = BuildMode ? GetBuildGroundPoint() : GetCursorWorldPoint();
             if (BuildMode) UpdateBuildPreview(cursorWorld);
@@ -196,6 +213,7 @@ namespace MosslightFrontier
                 MainCamera.transform.position = new Vector3(0, 32, -39);
                 MainCamera.transform.rotation = Quaternion.Euler(37, 0, 0);
                 MainCamera.backgroundColor = new Color(0.09f, 0.14f, 0.15f);
+                ApplyWorldSky(false);
             }
             interactionPrompt = string.Empty;
             interactionPromptTimer = 0;
@@ -235,6 +253,7 @@ namespace MosslightFrontier
             Cursor.lockState = CursorLockMode.Locked;
             Cursor.visible = false;
             MainCamera.backgroundColor = new Color(0.31f, 0.42f, 0.35f);
+            ApplyWorldSky(true);
             WorldVisitData visit = GetOrCreateVisit(Character, World);
             Vector3 playerPosition = Mathf.Abs(visit.x) < 0.01f && Mathf.Abs(visit.z) < 0.01f
                 ? WorldGenerator.VillageSpawnPoint
@@ -269,6 +288,7 @@ namespace MosslightFrontier
             CleanupWorld();
             worldRoot = new GameObject("World - " + World.name).transform;
             worldRoot.position = Vector3.zero;
+            LoadSavedMapMarkers();
             resourceRoot = new GameObject("Streamed wilderness chunks").transform;
             resourceRoot.SetParent(worldRoot, false);
             structureRoot = new GameObject("Player structures").transform;
@@ -318,7 +338,7 @@ namespace MosslightFrontier
             float size = WorldGenerator.ChunkSize;
             float variation = Mathf.PerlinNoise((chunkX + World.seed * 0.001f) * 0.16f, (chunkZ - World.seed * 0.001f) * 0.16f);
             Color groundColor = Color.Lerp(new Color(0.31f, 0.4f, 0.29f), new Color(0.36f, 0.44f, 0.32f), variation * 0.38f);
-            GameObject ground = MakePrimitive(PrimitiveType.Plane, "Mosslight ground", chunk, new Vector3(size * 0.5f, 0, size * 0.5f), new Vector3(size / 10f, 1, size / 10f), ColorMat(groundColor));
+            GameObject ground = MakePrimitive(PrimitiveType.Plane, "Mosslight ground", chunk, new Vector3(size * 0.5f, 0, size * 0.5f), new Vector3(size / 10f, 1, size / 10f), GroundMat(groundColor));
             ground.isStatic = true;
 
             List<ResourceRecord> records = WorldGenerator.EnsureChunkResources(World, chunkX, chunkZ);
@@ -327,7 +347,8 @@ namespace MosslightFrontier
 
             System.Random random = new System.Random(WorldGenerator.ChunkSeed(World.seed, chunkX, chunkZ) ^ 0xF011A);
             Material bark = ColorMat(new Color(0.29f, 0.2f, 0.13f));
-            Material[] leaves = { ColorMat(new Color(0.16f, 0.3f, 0.22f)), ColorMat(new Color(0.2f, 0.36f, 0.25f)), ColorMat(new Color(0.28f, 0.41f, 0.27f)) };
+            Material[] leaves = { ColorMat(new Color(0.16f, 0.3f, 0.22f)), ColorMat(new Color(0.2f, 0.36f, 0.25f)), ColorMat(new Color(0.28f, 0.41f, 0.27f)),
+                ColorMat(new Color(0.13f, 0.27f, 0.2f)), ColorMat(new Color(0.24f, 0.4f, 0.21f)), ColorMat(new Color(0.33f, 0.46f, 0.26f)) };
             int treeCount = random.Next(1, 4);
             for (int i = 0; i < treeCount; i++)
             {
@@ -424,6 +445,7 @@ namespace MosslightFrontier
             }
             if (!found) return;
 
+            RegisterMapMarker("hamlet_" + chunkX + "_" + chunkZ, MapMarkerKind.Hamlet, "Wayfarer hamlet", site.x, site.z);
             string name = "Wayfarer hamlet " + chunkX + "_" + chunkZ;
             Material plaster = ColorMat(new Color(0.57f, 0.53f, 0.42f));
             Material timber = ColorMat(new Color(0.29f, 0.2f, 0.14f));
@@ -480,6 +502,7 @@ namespace MosslightFrontier
             Transform camp = new GameObject("Roadside camp").transform;
             camp.SetParent(chunk, false);
             camp.position = site;
+            RegisterMapMarker("camp_" + chunkX + "_" + chunkZ, MapMarkerKind.Camp, "Roadside camp", site.x, site.z);
             camp.rotation = Quaternion.Euler(0, random.Next(0, 360), 0);
             Material canvas = ColorMat(random.Next(2) == 0 ? new Color(0.53f, 0.35f, 0.22f) : new Color(0.48f, 0.49f, 0.34f));
             Material seam = ColorMat(new Color(0.28f, 0.24f, 0.18f));
@@ -647,9 +670,237 @@ namespace MosslightFrontier
             }
         }
 
+        // ---- Village residents ----------------------------------------------------------------
+
+        // Village residents live outside the streamed chunks. If one ever ends up below the world
+        // (for example after loading a save far from the village) it is put back at its post.
+        private void UpdateVillageResidents()
+        {
+            residentCheckTimer -= Time.unscaledDeltaTime;
+            if (residentCheckTimer > 0f) return;
+            residentCheckTimer = 1f;
+            for (int i = villageResidents.Count - 1; i >= 0; i--)
+            {
+                NpcActor resident = villageResidents[i];
+                if (resident == null) { villageResidents.RemoveAt(i); continue; }
+                if (resident.HasFallen) resident.ReturnHome();
+            }
+        }
+
+        // ---- Map -------------------------------------------------------------------------------
+
+        public Vector2 PlayerMapPosition => Player != null ? new Vector2(Player.transform.position.x, Player.transform.position.z) : Vector2.zero;
+        public float PlayerYaw => Player != null ? Player.transform.eulerAngles.y : 0f;
+
+        /// <summary>Every place currently shown on the map (village, gate, discovered places, your stations).</summary>
+        public IReadOnlyList<MapMarker> MapMarkers
+        {
+            get
+            {
+                if (Time.unscaledTime - mapMarkerCacheTime > 0.4f) RebuildMapMarkerCache();
+                return mapMarkerCache;
+            }
+        }
+
+        public MapMarker TrackedMarker
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(TrackedMarkerId)) return null;
+                IReadOnlyList<MapMarker> markers = MapMarkers;
+                for (int i = 0; i < markers.Count; i++)
+                    if (markers[i].id == TrackedMarkerId) return markers[i];
+                return null;
+            }
+        }
+
+        public void ToggleTrackedMarker(MapMarker marker)
+        {
+            if (marker == null) return;
+            if (TrackedMarkerId == marker.id)
+            {
+                TrackedMarkerId = string.Empty;
+                ShowNotice("Stopped tracking " + marker.label);
+            }
+            else
+            {
+                TrackedMarkerId = marker.id;
+                ShowNotice("Tracking " + marker.label);
+            }
+        }
+
+        private void RebuildMapMarkerCache()
+        {
+            mapMarkerCacheTime = Time.unscaledTime;
+            mapMarkerCache.Clear();
+            mapMarkerCache.Add(new MapMarker { id = "village", kind = MapMarkerKind.Village, label = "Hollowglen village", position = WorldGenerator.VillageCenter });
+            mapMarkerCache.Add(new MapMarker { id = "gate", kind = MapMarkerKind.Gate, label = "The Rift Gate", position = new Vector2(portalPosition.x, portalPosition.z) });
+            foreach (KeyValuePair<string, MapMarker> pair in discoveredMarkers) mapMarkerCache.Add(pair.Value);
+            if (World == null || World.buildings == null) return;
+            for (int i = 0; i < World.buildings.Count; i++)
+            {
+                BuildRecord record = World.buildings[i];
+                if (record == null || record.kind != BuildKind.Station) continue;
+                mapMarkerCache.Add(new MapMarker
+                {
+                    id = "station_" + record.id,
+                    kind = MapMarkerKind.Station,
+                    label = "Your " + StationLabel(record.stationKind),
+                    position = new Vector2(record.x, record.z)
+                });
+            }
+        }
+
+        private void LoadSavedMapMarkers()
+        {
+            discoveredMarkers.Clear();
+            mapMarkerCacheTime = -10f;
+            if (Character == null || World == null) return;
+            WorldVisitData visit = Character.Visit(World.id);
+            if (visit.mapMarkers == null) { visit.mapMarkers = new List<string>(); return; }
+            for (int i = 0; i < visit.mapMarkers.Count; i++)
+            {
+                MapMarker marker = MapMarker.Parse(visit.mapMarkers[i]);
+                if (marker != null && !discoveredMarkers.ContainsKey(marker.id)) discoveredMarkers.Add(marker.id, marker);
+            }
+        }
+
+        private void RegisterMapMarker(string id, MapMarkerKind kind, string label, float x, float z)
+        {
+            if (discoveredMarkers.ContainsKey(id)) return;
+            MapMarker marker = new MapMarker { id = id, kind = kind, label = label, position = new Vector2(x, z) };
+            discoveredMarkers.Add(id, marker);
+            mapMarkerCacheTime = -10f;
+            if (Character != null && World != null)
+            {
+                WorldVisitData visit = Character.Visit(World.id);
+                if (visit.mapMarkers == null) visit.mapMarkers = new List<string>();
+                visit.mapMarkers.Add(marker.Serialize());
+            }
+            if (IsPlaying) ShowNotice("Discovered \u00b7 " + label);
+        }
+
+        // ---- Look: sky and ground ---------------------------------------------------------------
+
+        private void ApplyWorldSky(bool inWorld)
+        {
+            if (MainCamera == null) return;
+            if (!inWorld) { MainCamera.clearFlags = CameraClearFlags.SolidColor; return; }
+            if (skyMaterial == null)
+            {
+                Shader shader = Shader.Find("Skybox/Procedural");
+                if (shader != null)
+                {
+                    skyMaterial = new Material(shader);
+                    skyMaterial.SetColor("_SkyTint", new Color(0.46f, 0.62f, 0.8f));
+                    skyMaterial.SetColor("_GroundColor", new Color(0.55f, 0.62f, 0.55f));
+                    skyMaterial.SetFloat("_AtmosphereThickness", 0.95f);
+                    skyMaterial.SetFloat("_Exposure", 1.2f);
+                    skyMaterial.SetFloat("_SunSize", 0.045f);
+                }
+            }
+            if (skyMaterial != null)
+            {
+                RenderSettings.skybox = skyMaterial;
+                MainCamera.clearFlags = CameraClearFlags.Skybox;
+            }
+            else MainCamera.clearFlags = CameraClearFlags.SolidColor;
+        }
+
+        private static float HashNoise(int x, int y, int seed)
+        {
+            unchecked
+            {
+                int h = x * 374761393 + y * 668265263 + seed * 1274126177;
+                h = (h ^ (h >> 13)) * 1274126177;
+                h ^= h >> 16;
+                return (h & 0xFFFFFF) / (float)0x1000000;
+            }
+        }
+
+        // Value noise that repeats seamlessly every `cells` lattice cells (u and v are in 0..1).
+        private static float TilingNoise(float u, float v, int cells, int seed)
+        {
+            float x = u * cells;
+            float y = v * cells;
+            int x0 = Mathf.FloorToInt(x);
+            int y0 = Mathf.FloorToInt(y);
+            float fx = x - x0;
+            float fy = y - y0;
+            fx = fx * fx * (3f - 2f * fx);
+            fy = fy * fy * (3f - 2f * fy);
+            int x1 = (x0 + 1) % cells;
+            int y1 = (y0 + 1) % cells;
+            x0 %= cells;
+            y0 %= cells;
+            float a = HashNoise(x0, y0, seed);
+            float b = HashNoise(x1, y0, seed);
+            float c = HashNoise(x0, y1, seed);
+            float d = HashNoise(x1, y1, seed);
+            return Mathf.Lerp(Mathf.Lerp(a, b, fx), Mathf.Lerp(c, d, fx), fy);
+        }
+
+        private static byte ToByte(float value) => (byte)Mathf.RoundToInt(Mathf.Clamp01(value) * 255f);
+
+        // One shared, seamlessly tiling grass texture: broad mossy patches, fine grain and darker tufts.
+        private static Texture2D GroundTexture()
+        {
+            if (groundTexture != null) return groundTexture;
+            const int size = 256;
+            Color32[] pixels = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float u = x / (float)size;
+                    float v = y / (float)size;
+                    float broad = TilingNoise(u, v, 4, 11) * 0.5f + TilingNoise(u, v, 8, 23) * 0.3f + TilingNoise(u, v, 16, 37) * 0.2f;
+                    float fine = TilingNoise(u, v, 64, 53);
+                    float tuft = TilingNoise(u, v, 128, 71);
+                    float brightness = 0.8f + broad * 0.3f + (fine - 0.5f) * 0.1f;
+                    if (tuft > 0.82f) brightness *= 0.86f;
+                    float r = brightness * (0.96f + (TilingNoise(u, v, 6, 83) - 0.5f) * 0.1f);
+                    float b = brightness * (0.94f + (TilingNoise(u, v, 6, 97) - 0.5f) * 0.1f);
+                    pixels[y * size + x] = new Color32(ToByte(r), ToByte(brightness), ToByte(b), 255);
+                }
+            }
+            groundTexture = new Texture2D(size, size, TextureFormat.RGBA32, true);
+            groundTexture.name = "Mosslight grass";
+            groundTexture.wrapMode = TextureWrapMode.Repeat;
+            groundTexture.filterMode = FilterMode.Bilinear;
+            groundTexture.anisoLevel = 4;
+            groundTexture.SetPixels32(pixels);
+            groundTexture.Apply(true, true);
+            return groundTexture;
+        }
+
+        private static Material GroundMat(Color tint)
+        {
+            Color adjusted = new Color(tint.r * 1.07f, tint.g * 1.07f, tint.b * 1.07f, 1f);
+            int key = adjusted.GetHashCode();
+            Material cached;
+            if (GroundMaterialCache.TryGetValue(key, out cached) && cached != null) return cached;
+            Material material = new Material(ColorMat(adjusted));
+            Texture2D texture = GroundTexture();
+            string property = material.HasProperty("_BaseMap") ? "_BaseMap" : material.HasProperty("_MainTex") ? "_MainTex" : null;
+            if (property != null)
+            {
+                material.SetTexture(property, texture);
+                material.SetTextureScale(property, new Vector2(2f, 2f));
+            }
+            GroundMaterialCache[key] = material;
+            return material;
+        }
+
         private void CreateVillage()
         {
             Vector3 center = new Vector3(WorldGenerator.VillageCenter.x, 0, WorldGenerator.VillageCenter.y);
+            // The village lives outside the streamed chunks, but its only floor used to be the chunk ground,
+            // which is destroyed when the player walks away. Residents then fell through the world and were
+            // gone for good. This invisible slab (just below the chunk ground) keeps them standing.
+            GameObject villageBedrock = MakePrimitive(PrimitiveType.Cube, "Hollowglen bedrock", worldRoot, center + new Vector3(0, -0.58f, 0), new Vector3(96f, 1f, 96f), ColorMat(new Color(0.3f, 0.36f, 0.27f)));
+            Renderer bedrockRenderer = villageBedrock.GetComponent<Renderer>();
+            if (bedrockRenderer != null) bedrockRenderer.enabled = false;
             Material path = ColorMat(new Color(0.53f, 0.47f, 0.34f));
             Material lantern = ColorMat(new Color(1f, 0.68f, 0.34f), true);
             GameObject plaza = MakePrimitive(PrimitiveType.Cylinder, "Hollowglen plaza", worldRoot, center + Vector3.up * 0.025f, new Vector3(15f, 0.035f, 15f), ColorMat(new Color(0.58f, 0.56f, 0.42f)));
@@ -721,6 +972,8 @@ namespace MosslightFrontier
                 flame.GetComponent<Collider>().enabled = false;
             }
             CreateCastleAndRamparts(center);
+            villageResidents.Clear();
+            villageResidents.AddRange(worldRoot.GetComponentsInChildren<NpcActor>());
         }
 
         private Vector3[] VillagePatrol(Vector3 center, float radius, float startAngle, int count)
@@ -1328,6 +1581,9 @@ namespace MosslightFrontier
             Material material = new Material(shader);
             if (material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", color);
             if (material.HasProperty("_Color")) material.SetColor("_Color", color);
+            if (material.HasProperty("_Smoothness")) material.SetFloat("_Smoothness", emissive ? 0.4f : 0.16f);
+            if (material.HasProperty("_Metallic")) material.SetFloat("_Metallic", 0f);
+            material.enableInstancing = true;
             if (emissive)
             {
                 material.EnableKeyword("_EMISSION");
@@ -2422,6 +2678,9 @@ namespace MosslightFrontier
             if (MainCamera != null && worldRoot != null && MainCamera.transform.IsChildOf(worldRoot)) MainCamera.transform.SetParent(null, true);
             if (worldRoot != null) Destroy(worldRoot.gameObject);
             streamingChunks.Clear();
+            villageResidents.Clear();
+            discoveredMarkers.Clear();
+            mapMarkerCacheTime = -10f;
             hasStreamedChunkCenter = false;
             worldRoot = null; resourceRoot = null; structureRoot = null; projectileRoot = null; portal = null;
             Player = null; CurrentBoss = null; CurrentVendor = null;
