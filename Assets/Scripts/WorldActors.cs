@@ -159,8 +159,13 @@ namespace MosslightFrontier
         private float verticalVelocity;
         private float pitch;
         private float weaponSwingTimer;
+        private Vector3 dodgeDirection;
+        private float dodgeTimer;
+        private float dodgeCooldownTimer;
         private Transform viewWeaponRoot;
+        public float LookSensitivity { get; private set; } = 0.12f;
         public bool DeveloperFlight { get; private set; }
+        public bool IsInvulnerable => dodgeTimer > 0f;
 
         public void Initialize(GameManager owner)
         {
@@ -174,6 +179,8 @@ namespace MosslightFrontier
             camera.transform.localPosition = new Vector3(0, 1.62f, 0);
             pitch = 8f;
             camera.transform.localRotation = Quaternion.Euler(pitch, 0, 0);
+            SetLookSensitivity(PlayerPrefs.GetFloat("MosslightFrontier.LookSensitivity", 0.12f));
+            camera.fieldOfView = Mathf.Clamp(PlayerPrefs.GetFloat("MosslightFrontier.CameraFov", 75f), 60f, 100f);
             RefreshHeldWeapon(game.Character.equippedWeapon, game.Character.gunTier);
         }
 
@@ -270,14 +277,26 @@ namespace MosslightFrontier
 
         public void Look(Vector2 mouseDelta)
         {
-            const float sensitivity = 0.12f;
-            transform.Rotate(Vector3.up, mouseDelta.x * sensitivity, Space.Self);
-            pitch = Mathf.Clamp(pitch - mouseDelta.y * sensitivity, -78f, 78f);
+            transform.Rotate(Vector3.up, mouseDelta.x * LookSensitivity, Space.Self);
+            pitch = Mathf.Clamp(pitch - mouseDelta.y * LookSensitivity, -78f, 78f);
             if (game.MainCamera != null) game.MainCamera.transform.localRotation = Quaternion.Euler(pitch, 0, 0);
+        }
+
+        public bool TryDodge(Vector2 input)
+        {
+            if (controller == null || DeveloperFlight || dodgeCooldownTimer > 0f) return false;
+            Vector3 direction = transform.right * input.x + transform.forward * input.y;
+            if (direction.sqrMagnitude < 0.01f) direction = transform.forward;
+            dodgeDirection = direction.normalized;
+            dodgeTimer = 0.2f;
+            dodgeCooldownTimer = 1.15f;
+            return true;
         }
 
         public void Move(Vector2 input, float speed, bool jump, bool ascend = false, bool descend = false)
         {
+            if (controller == null) return;
+            dodgeCooldownTimer = Mathf.Max(0f, dodgeCooldownTimer - Time.deltaTime);
             Vector3 move = transform.right * input.x + transform.forward * input.y;
             if (move.sqrMagnitude > 1f) move.Normalize();
             if (DeveloperFlight)
@@ -287,10 +306,21 @@ namespace MosslightFrontier
                 controller.Move((move * speed + Vector3.up * vertical * speed) * Time.deltaTime);
                 return;
             }
+            bool dodging = dodgeTimer > 0f;
+            if (dodging)
+            {
+                controller.Move(dodgeDirection * 14f * Time.deltaTime);
+                dodgeTimer = Mathf.Max(0f, dodgeTimer - Time.deltaTime);
+            }
             if (controller.isGrounded && verticalVelocity < 0) verticalVelocity = -2f;
             if (controller.isGrounded && jump) verticalVelocity = 6.8f;
             verticalVelocity -= 18f * Time.deltaTime;
-            controller.Move((move * speed + Vector3.up * verticalVelocity) * Time.deltaTime);
+            controller.Move((move * (dodging ? 0f : speed) + Vector3.up * verticalVelocity) * Time.deltaTime);
+        }
+
+        public void SetLookSensitivity(float value)
+        {
+            LookSensitivity = Mathf.Clamp(value, 0.04f, 0.32f);
         }
 
         public void Teleport(Vector3 destination)
@@ -332,6 +362,8 @@ namespace MosslightFrontier
         private Transform rightLeg;
         private Transform leftArm;
         private Transform rightArm;
+        private Transform packedVisual;
+        private Vector3 packedVisualOrigin;
 
         public void Initialize(GameManager owner, string name, NpcKind npcKind)
         {
@@ -384,6 +416,12 @@ namespace MosslightFrontier
             rightLeg = legB;
             leftArm = armA;
             rightArm = armB;
+        }
+
+        public void SetPackedVisual(Transform visual)
+        {
+            packedVisual = visual;
+            packedVisualOrigin = visual != null ? visual.localPosition : Vector3.zero;
         }
 
         /// <summary>True if the NPC has dropped out of the world (e.g. the ground chunk under it was unloaded).</summary>
@@ -503,6 +541,14 @@ namespace MosslightFrontier
 
         private void AnimateWalk(bool walking)
         {
+            if (packedVisual != null)
+            {
+                float phase = Time.time * (walking ? 8f : 1.8f) + routineOrder * 1.7f;
+                float bob = walking ? Mathf.Abs(Mathf.Sin(phase)) * 0.055f : Mathf.Sin(phase) * 0.012f;
+                packedVisual.localPosition = packedVisualOrigin + Vector3.up * bob;
+                packedVisual.localRotation = Quaternion.Euler(walking ? Mathf.Sin(phase) * 2.2f : 0f, 0f, walking ? Mathf.Sin(phase) * 1.5f : 0f);
+                return;
+            }
             float swing = walking ? Mathf.Sin(Time.time * 7.2f + routineOrder * 1.7f) * 23f : 0f;
             if (leftLeg != null) leftLeg.localRotation = Quaternion.Euler(swing, 0, 0);
             if (rightLeg != null) rightLeg.localRotation = Quaternion.Euler(-swing, 0, 0);
@@ -629,12 +675,14 @@ namespace MosslightFrontier
         public GameManager game;
         public EnemyKind kind;
         public float health;
+        public float maxHealth;
         private Vector3 home;
         private float attackTimer;
         private float wanderTimer;
         private float verticalVelocity;
         private Vector3 wanderTarget;
         private Renderer bodyRenderer;
+        private Color bodyBaseColor;
         private CharacterController controller;
         private Transform visualRoot;
         private float animationPhase;
@@ -644,7 +692,7 @@ namespace MosslightFrontier
             game = owner;
             kind = enemyKind;
             home = origin;
-            health = 36f + game.BossesDefeated * 5f;
+            health = maxHealth = 36f + game.BossesDefeated * 5f;
             attackTimer = 1f;
             animationPhase = UnityEngine.Random.Range(0f, Mathf.PI * 2f);
             Color hide = kind == EnemyKind.Bogling ? new Color(0.31f, 0.5f, 0.34f) : kind == EnemyKind.AshHound ? new Color(0.61f, 0.28f, 0.21f) : new Color(0.36f, 0.48f, 0.72f);
@@ -654,6 +702,7 @@ namespace MosslightFrontier
             if (kind == EnemyKind.Bogling) BuildBogling(hide);
             else if (kind == EnemyKind.AshHound) BuildAshHound(hide);
             else BuildHollowWisp(hide);
+            bodyBaseColor = bodyRenderer != null ? bodyRenderer.material.color : hide;
             controller = gameObject.AddComponent<CharacterController>();
             controller.height = 1.72f;
             controller.radius = 0.4f;
@@ -788,6 +837,14 @@ namespace MosslightFrontier
                 }
                 return;
             }
+            bool attackReady = kind == EnemyKind.HollowWisp ? distance >= 7f && distance < 19f : distance <= 1.65f;
+            float windup = attackReady ? 1f - Mathf.Clamp01(attackTimer / 0.55f) : 0f;
+            if (bodyRenderer != null)
+            {
+                float pulse = 0.82f + Mathf.Sin(Time.time * 26f + animationPhase) * 0.18f;
+                Color warningColor = kind == EnemyKind.HollowWisp ? new Color(0.7f, 0.95f, 1f) : new Color(1f, 0.36f, 0.15f);
+                bodyRenderer.material.color = Color.Lerp(bodyBaseColor, warningColor, windup * pulse);
+            }
             if (kind == EnemyKind.HollowWisp && distance >= 7f && distance < 19f)
             {
                 attackTimer -= Time.deltaTime;
@@ -813,7 +870,7 @@ namespace MosslightFrontier
                     if (attackTimer <= 0)
                     {
                         attackTimer = kind == EnemyKind.AshHound ? 1.05f : 1.35f;
-                        game.HurtPlayer(5f + game.BossesDefeated * 0.45f);
+                        game.HurtPlayer(5f + game.BossesDefeated * 0.45f, transform.position);
                     }
                 }
             }
@@ -844,6 +901,8 @@ namespace MosslightFrontier
         public void TakeDamage(float amount)
         {
             if (health <= 0) return;
+            bool killed = health <= amount;
+            game.RegisterCombatHit(killed);
             health -= amount;
             if (bodyRenderer != null) bodyRenderer.material.color = Color.white;
             if (health <= 0) game.EnemyDefeated(this);
@@ -943,9 +1002,10 @@ namespace MosslightFrontier
             {
                 int amount = record.kind == NodeKind.CrystalCluster || record.kind == NodeKind.AmberCluster || record.kind == NodeKind.MooncapPatch ? 2 :
                     record.kind == NodeKind.IronVein || record.kind == NodeKind.CopperVein || record.kind == NodeKind.CoalSeam || record.kind == NodeKind.Boulder ? 3 : 2;
-                game.Collect(RewardKind(record.kind), amount);
-                if (record.kind == NodeKind.Tree) game.Collect(ResourceKind.Fiber, 1);
-                if (record.kind == NodeKind.Brush) game.Collect(ResourceKind.Fiber, 2);
+                ResourceKind rewardKind = RewardKind(record.kind);
+                if (record.kind == NodeKind.Tree) game.Collect(rewardKind, amount, ResourceKind.Fiber, 1);
+                else if (record.kind == NodeKind.Brush) game.Collect(rewardKind, amount, ResourceKind.Fiber, 2);
+                else game.Collect(rewardKind, amount);
                 game.RemoveResource(record);
                 Destroy(gameObject);
             }
@@ -1003,6 +1063,9 @@ namespace MosslightFrontier
         private Vector3 home;
         private Transform model;
         private Rigidbody movementBody;
+        private Renderer attackTellRenderer;
+        private Color attackTellBaseEmission;
+        private Vector3 attackTellBaseScale;
 
         public static string BossNameForTier(int bossTier)
         {
@@ -1087,7 +1150,10 @@ namespace MosslightFrontier
                 BossPart(PrimitiveType.Sphere, "Mire core", new Vector3(0, 1.1f, 0), new Vector3(1.8f, 2f, 1.5f), hide);
                 BossPart(PrimitiveType.Sphere, "Amber crown", new Vector3(0, 2.1f, 0.18f), new Vector3(1f, 0.9f, 0.9f), glow);
             }
-            BossPart(PrimitiveType.Sphere, "Luminous eyes", new Vector3(0, 2.03f, 0.63f), new Vector3(0.43f, 0.19f, 0.12f), glow);
+            GameObject eyes = BossPart(PrimitiveType.Sphere, "Luminous eyes", new Vector3(0, 2.03f, 0.63f), new Vector3(0.43f, 0.19f, 0.12f), glow);
+            attackTellRenderer = eyes.GetComponent<Renderer>();
+            attackTellBaseScale = eyes.transform.localScale;
+            attackTellBaseEmission = accent * 0.75f;
         }
 
         private GameObject BossPart(PrimitiveType type, string partName, Vector3 position, Vector3 scale, Material material)
@@ -1128,10 +1194,18 @@ namespace MosslightFrontier
             }
             else
             {
-                game.HurtPlayer(touchDamage * Time.deltaTime);
+                game.HurtPlayer(touchDamage * Time.deltaTime, transform.position);
             }
 
             attackTimer -= Time.deltaTime;
+            float attackWindup = 1f - Mathf.Clamp01(attackTimer / 0.62f);
+            float windupPulse = 0.8f + Mathf.Sin(Time.time * 25f) * 0.2f;
+            if (attackTellRenderer != null)
+            {
+                attackTellRenderer.transform.localScale = attackTellBaseScale * (1f + attackWindup * 0.6f);
+                Material tellMaterial = attackTellRenderer.material;
+                if (tellMaterial.HasProperty("_EmissionColor")) tellMaterial.SetColor("_EmissionColor", Color.Lerp(attackTellBaseEmission, Color.white * 1.8f, attackWindup * windupPulse));
+            }
             if (attackTimer <= 0)
             {
                 attackTimer = Mathf.Max(0.8f, 3.25f - tier * 0.08f) * (enraged ? 0.72f : 1f);
@@ -1177,8 +1251,9 @@ namespace MosslightFrontier
         public void TakeDamage(float amount)
         {
             if (game == null || health <= 0) return;
+            bool killed = health <= amount;
+            game.RegisterCombatHit(killed);
             health -= amount;
-            game.ShowNotice(DisplayName + " · " + Mathf.Max(0, Mathf.CeilToInt(health)) + " health");
             if (health <= 0)
             {
                 game.BossDefeated(this);
@@ -1264,7 +1339,7 @@ namespace MosslightFrontier
                 Vector3 toPlayer = game.Player.transform.position + Vector3.up * 0.85f - transform.position;
                 if (toPlayer.magnitude <= step + 0.55f)
                 {
-                    game.HurtPlayer(damage);
+                    game.HurtPlayer(damage, transform.position);
                     Destroy(gameObject);
                     return;
                 }

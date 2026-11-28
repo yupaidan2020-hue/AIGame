@@ -6,13 +6,13 @@ namespace MosslightFrontier
 {
     public sealed class GameUI : MonoBehaviour
     {
-        private static readonly Color Ink = new Color(0.055f, 0.078f, 0.073f);
-        private static readonly Color Panel = new Color(0.105f, 0.145f, 0.125f);
-        private static readonly Color Card = new Color(0.15f, 0.2f, 0.165f);
-        private static readonly Color Moss = new Color(0.47f, 0.62f, 0.43f);
-        private static readonly Color Gold = new Color(0.91f, 0.7f, 0.39f);
-        private static readonly Color Cream = new Color(0.94f, 0.91f, 0.8f);
-        private static readonly Color Muted = new Color(0.68f, 0.73f, 0.65f);
+        private static readonly Color Ink = new Color(0.055f, 0.085f, 0.082f);
+        private static readonly Color Panel = new Color(0.105f, 0.16f, 0.15f);
+        private static readonly Color Card = new Color(0.16f, 0.235f, 0.21f);
+        private static readonly Color Moss = new Color(0.46f, 0.68f, 0.53f);
+        private static readonly Color Gold = new Color(0.94f, 0.73f, 0.38f);
+        private static readonly Color Cream = new Color(0.96f, 0.93f, 0.84f);
+        private static readonly Color Muted = new Color(0.73f, 0.79f, 0.72f);
 
         private GameManager game;
         private string page = "library";
@@ -39,6 +39,11 @@ namespace MosslightFrontier
         private GUIStyle cardStyle;
         private GUIStyle textStyle;
         private GUIStyle centeredStyle;
+        private GUIStyle rightSmallStyle;
+        private GUIStyle smallCenteredStyle;
+        private GUIStyle damageArrowStyle;
+        private GUIStyle promptStyle;
+        private GUIStyle keyCapStyle;
         private bool stylesReady;
         private int styledWidth;
         private BossActor boss;
@@ -46,6 +51,9 @@ namespace MosslightFrontier
         private NpcKind vendorKind;
         private StationKind stationKind;
         private bool craftingAtStation;
+        private float settingsSensitivity = 0.12f;
+        private float settingsFieldOfView = 75f;
+        private bool settingsDirty;
         private float mapHalfRange = 110f;
         private Vector2 mapListScroll;
         private const float MinimapRange = 55f;
@@ -56,11 +64,13 @@ namespace MosslightFrontier
         public void Initialize(GameManager owner)
         {
             game = owner;
+            settingsSensitivity = Mathf.Clamp(PlayerPrefs.GetFloat("MosslightFrontier.LookSensitivity", 0.12f), 0.04f, 0.32f);
+            settingsFieldOfView = Mathf.Clamp(PlayerPrefs.GetFloat("MosslightFrontier.CameraFov", 75f), 60f, 100f);
             pixel = CreateTexture(Color.white);
             buttonTexture = CreateTexture(Card);
-            buttonHoverTexture = CreateTexture(new Color(0.22f, 0.29f, 0.22f));
-            primaryTexture = CreateTexture(new Color(0.47f, 0.62f, 0.43f));
-            fieldTexture = CreateTexture(new Color(0.075f, 0.105f, 0.093f));
+            buttonHoverTexture = CreateTexture(new Color(0.26f, 0.38f, 0.31f));
+            primaryTexture = CreateTexture(new Color(0.46f, 0.68f, 0.53f));
+            fieldTexture = CreateTexture(new Color(0.075f, 0.115f, 0.108f));
             resourceIcons = CreateResourceIcons();
             resourceSprites = new Sprite[resourceIcons.Length];
             for (int i = 0; i < resourceIcons.Length; i++)
@@ -122,6 +132,7 @@ namespace MosslightFrontier
         public void TogglePause()
         {
             if (page != "game") return;
+            SaveSettingsIfDirty();
             if (panel == "vendor") game.CloseVendor();
             if (panel == "pause") panel = "";
             else if (panel.Length > 0) panel = "";
@@ -150,16 +161,19 @@ namespace MosslightFrontier
         {
             if (page != "game" || Keyboard.current == null) return;
             Keyboard kb = Keyboard.current;
+            if (kb.f1Key.wasPressedThisFrame) TogglePanel("help");
             if (kb.iKey.wasPressedThisFrame || kb.tabKey.wasPressedThisFrame) TogglePanel("inventory");
             if (kb.cKey.wasPressedThisFrame) TogglePanel("craft");
             if (kb.kKey.wasPressedThisFrame) TogglePanel("skills");
             if (kb.gKey.wasPressedThisFrame) TogglePanel("grimoire");
             if (kb.mKey.wasPressedThisFrame) TogglePanel("map");
+            if (kb.jKey.wasPressedThisFrame) TogglePanel("journal");
             if (kb.f3Key.wasPressedThisFrame) TogglePanel("dev");
         }
 
         private void TogglePanel(string key)
         {
+            SaveSettingsIfDirty();
             if (panel == "vendor") game.CloseVendor();
             panel = panel == key ? "" : key;
             craftingAtStation = false;
@@ -167,9 +181,16 @@ namespace MosslightFrontier
             SetCursorMode();
         }
 
+        private void SaveSettingsIfDirty()
+        {
+            if (!settingsDirty) return;
+            PlayerPrefs.Save();
+            settingsDirty = false;
+        }
+
         private void EnsureStyles()
         {
-            if (stylesReady && Mathf.Abs(styledWidth - Screen.width) < 220) return;
+            if (stylesReady && styledWidth == Screen.width) return;
             float scale = Mathf.Clamp(Screen.width / 1440f, 0.82f, 1.2f);
             titleStyle = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(38 * scale), fontStyle = FontStyle.Bold, normal = { textColor = Cream } };
             subtitleStyle = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(16 * scale), wordWrap = true, normal = { textColor = Muted } };
@@ -203,6 +224,11 @@ namespace MosslightFrontier
                 normal = { textColor = Cream, background = fieldTexture }, focused = { textColor = Cream, background = fieldTexture }
             };
             centeredStyle = new GUIStyle(bodyStyle) { alignment = TextAnchor.MiddleCenter };
+            rightSmallStyle = new GUIStyle(smallStyle) { alignment = TextAnchor.MiddleRight };
+            smallCenteredStyle = new GUIStyle(smallStyle) { alignment = TextAnchor.MiddleCenter };
+            damageArrowStyle = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(30 * scale), fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter, normal = { textColor = Color.white } };
+            promptStyle = new GUIStyle(bodyStyle) { alignment = TextAnchor.MiddleLeft };
+            keyCapStyle = new GUIStyle(smallCenteredStyle) { fontStyle = FontStyle.Bold, normal = { textColor = Ink } };
             styledWidth = Screen.width;
             stylesReady = true;
         }
@@ -341,84 +367,338 @@ namespace MosslightFrontier
 
         private void DrawGame()
         {
-            DrawRect(new Rect(0, 0, Screen.width, 78), new Color(Ink.r, Ink.g, Ink.b, 0.94f));
-            DrawRect(new Rect(0, 77, Screen.width, 2), new Color(Moss.r, Moss.g, Moss.b, 0.9f));
+            const float headerHeight = 78f;
+            DrawRect(new Rect(0, 0, Screen.width, headerHeight), new Color(Ink.r, Ink.g, Ink.b, 0.97f));
+            DrawRect(new Rect(0, 0, Screen.width, 2), Gold);
+            DrawRect(new Rect(0, headerHeight - 2, Screen.width, 2), new Color(Moss.r, Moss.g, Moss.b, 0.82f));
+
             ResourceInventory inventory = game.Character.inventory;
-            bool compact = Screen.width < 1120;
-            if (compact)
+            int resourceSlots = Screen.width < 900 ? 3 : 5;
+            float chipWidth = Screen.width < 900 ? 58f : Screen.width < 1200 ? 66f : 74f;
+            float chipGap = 5f;
+            float resourceStripWidth = resourceSlots * chipWidth + (resourceSlots - 1) * chipGap;
+            float resourceX = Screen.width - 16f - resourceStripWidth;
+            float worldWidth = Mathf.Clamp(Screen.width * 0.2f, 150f, 264f);
+            float worldX = 16f;
+            float healthX = worldX + worldWidth + 10f;
+            float healthWidth = Mathf.Clamp(Screen.width * 0.18f, 168f, 238f);
+            float statusX = healthX + healthWidth + 10f;
+            float statusWidth = resourceX - statusX - 10f;
+
+            Rect worldRect = new Rect(worldX, 8f, worldWidth, 62f);
+            DrawCard(worldRect, Panel);
+            GUI.Label(new Rect(worldRect.x + 12f, worldRect.y + 7f, worldRect.width - 24f, 22f), game.CurrentWorldName, headingStyle);
+            GUI.Label(new Rect(worldRect.x + 13f, worldRect.y + 36f, worldRect.width - 26f, 18f),
+                "LEVEL " + game.Character.level + "    ·    TIER " + (game.BossesDefeated + 1) + "    ·    " + game.BossesDefeated + " VICTORIES", smallStyle);
+
+            Rect healthRect = new Rect(healthX, 8f, healthWidth, 62f);
+            DrawCard(healthRect, Panel);
+            GUI.Label(new Rect(healthRect.x + 12f, healthRect.y + 6f, healthRect.width - 24f, 18f), "VITALS", smallStyle);
+            GUI.Label(new Rect(healthRect.x + 12f, healthRect.y + 6f, healthRect.width - 24f, 18f),
+                Mathf.CeilToInt(game.PlayerHealth) + " / " + game.MaxHealthDisplay, rightSmallStyle);
+            Color healthColor = Color.Lerp(new Color(0.78f, 0.33f, 0.28f), new Color(0.49f, 0.76f, 0.53f), game.HealthFraction);
+            DrawRect(new Rect(healthRect.x + 10f, healthRect.y + 32f, healthRect.width - 20f, 17f), new Color(0.035f, 0.055f, 0.05f));
+            DrawRect(new Rect(healthRect.x + 12f, healthRect.y + 34f, (healthRect.width - 24f) * Mathf.Clamp01(game.HealthFraction), 13f), healthColor);
+            DrawRect(new Rect(healthRect.x + 10f, healthRect.y + 54f, healthRect.width - 20f, 3f), new Color(0.035f, 0.055f, 0.05f));
+            DrawRect(new Rect(healthRect.x + 10f, healthRect.y + 54f, (healthRect.width - 20f) * game.ExperienceFraction, 3f), Gold);
+
+            if (statusWidth >= 160f)
             {
-                GUI.Label(new Rect(16, 10, 220, 26), game.CurrentWorldName, headingStyle);
-                GUI.Label(new Rect(18, 43, 210, 18), "TIER " + (game.BossesDefeated + 1) + "   ·   " + game.BossesDefeated + " defeated", smallStyle);
-                DrawBar(new Rect(242, 17, 170, 22), game.HealthFraction, new Color(0.52f, 0.72f, 0.48f), "HEALTH " + Mathf.CeilToInt(game.PlayerHealth) + " / " + game.MaxHealthDisplay);
-                GUI.Label(new Rect(18, 59, Screen.width - 36, 17), "WOOD " + inventory.timber + "  STONE " + inventory.stone + "  IRON " + inventory.iron + "  CRYSTAL " + inventory.crystal + "  FIBER " + inventory.fiber + "  COINS " + game.Character.coins, smallStyle);
+                float loadoutWidth = Mathf.Min(220f, statusWidth);
+                Rect loadoutRect = new Rect(statusX, 8f, loadoutWidth, 62f);
+                DrawCard(loadoutRect, Panel);
+                GUI.Label(new Rect(loadoutRect.x + 12f, loadoutRect.y + 6f, loadoutRect.width - 24f, 17f), "LOADOUT", smallStyle);
+                GUI.Label(new Rect(loadoutRect.x + 12f, loadoutRect.y + 23f, loadoutRect.width - 24f, 20f), game.EquippedWeaponLabel, bodyStyle);
+                GUI.Label(new Rect(loadoutRect.x + 12f, loadoutRect.y + 44f, loadoutRect.width - 24f, 14f),
+                    "ARMOR  " + game.EquippedArmorProtection + "% guard", smallStyle);
+
+                float spellCardX = loadoutRect.xMax + 8f;
+                float spellCardWidth = Mathf.Min(210f, statusX + statusWidth - spellCardX);
+                if (spellCardWidth >= 150f)
+                {
+                    Rect spellRect = new Rect(spellCardX, 8f, spellCardWidth, 62f);
+                    DrawCard(spellRect, Panel);
+                    GUI.Label(new Rect(spellRect.x + 12f, spellRect.y + 6f, spellRect.width - 24f, 17f), "ACTIVE SPELL", smallStyle);
+                    GUI.Label(new Rect(spellRect.x + 12f, spellRect.y + 23f, spellRect.width - 24f, 20f), game.CurrentSpellLabel, bodyStyle);
+                    GUI.Label(new Rect(spellRect.x + 12f, spellRect.y + 44f, spellRect.width - 24f, 14f),
+                        game.SpellCount > 0 ? game.SpellCount + " PAGES  ·  Q TO CAST" : "LEARN AT A SPELLKEEPER", smallStyle);
+                }
             }
-            else
+
+            float chipX = resourceX;
+            DrawHudResource(new Rect(chipX, 8f, chipWidth, 62f), 0, inventory.timber, "WOOD"); chipX += chipWidth + chipGap;
+            DrawHudResource(new Rect(chipX, 8f, chipWidth, 62f), 1, inventory.stone, "STONE"); chipX += chipWidth + chipGap;
+            DrawHudResource(new Rect(chipX, 8f, chipWidth, 62f), 2, inventory.iron, "IRON"); chipX += chipWidth + chipGap;
+            if (resourceSlots > 3)
             {
-                GUI.Label(new Rect(22, 12, 330, 27), game.CurrentWorldName + "   ·   Hollowglen", headingStyle);
-                GUI.Label(new Rect(22, 44, 330, 20), "TIER " + (game.BossesDefeated + 1) + "   /   " + game.BossesDefeated + " bosses defeated", smallStyle);
-                DrawBar(new Rect(365, 18, 226, 21), game.HealthFraction, new Color(0.52f, 0.72f, 0.48f), "HEALTH   " + Mathf.CeilToInt(game.PlayerHealth) + " / " + game.MaxHealthDisplay);
-                float helpWidth = Mathf.Min(470, Screen.width * 0.38f);
-                float helpX = Screen.width - helpWidth - 18;
-                float resourceWidth = Mathf.Max(100, helpX - 377);
-                GUI.Label(new Rect(365, 43, resourceWidth, 19), "WOOD " + inventory.timber + "   STONE " + inventory.stone + "   IRON " + inventory.iron, smallStyle);
-                GUI.Label(new Rect(365, 60, resourceWidth, 17), "CRYSTAL " + inventory.crystal + "   FIBER " + inventory.fiber + "   COINS " + game.Character.coins, smallStyle);
-                GUI.Label(new Rect(helpX, 15, helpWidth, 22), "I PACK   ·   C CRAFT   ·   K SKILLS   ·   G GRIMOIRE   ·   M MAP", smallStyle);
-                GUI.Label(new Rect(helpX, 42, helpWidth, 20), "F gather   ·   E talk   ·   B build   ·   Q spell", smallStyle);
-                GUI.Label(new Rect(helpX, 60, helpWidth, 16), game.EquippedWeaponLabel + "   ·   " + game.EquippedArmorProtection + "% armor", smallStyle);
+                DrawHudResource(new Rect(chipX, 8f, chipWidth, 62f), 3, inventory.crystal, "CRYSTAL"); chipX += chipWidth + chipGap;
+                DrawHudResource(new Rect(chipX, 8f, chipWidth, 62f), -1, game.Character.coins, "COINS");
             }
 
             if (boss != null && game.CurrentBoss != null)
             {
                 float width = Mathf.Min(470, Screen.width - 48);
-                Rect bar = new Rect((Screen.width - width) * 0.5f, 96, width, 29);
-                DrawBar(bar, game.BossHealthFraction, new Color(0.75f, 0.35f, 0.3f), game.CurrentBoss.DisplayName + "    " + Mathf.CeilToInt(game.CurrentBoss.health) + " / " + Mathf.CeilToInt(game.CurrentBoss.maxHealth));
+                Rect bar = new Rect((Screen.width - width) * 0.5f, 94, width, 30);
+                DrawBar(bar, game.BossHealthFraction, new Color(0.78f, 0.34f, 0.31f),
+                    game.CurrentBoss.DisplayName + "    " + Mathf.CeilToInt(game.CurrentBoss.health) + " / " + Mathf.CeilToInt(game.CurrentBoss.maxHealth));
+            }
+
+            if (GameplayInputAllowed && !game.BuildMode && game.CurrentBoss == null) DrawTrailQuickCard();
+            if (GameplayInputAllowed && game.HasCombatTarget && !game.CombatTargetIsBoss)
+            {
+                Rect target = new Rect(Screen.width * 0.5f - 118f, Screen.height * 0.5f - 62f, 236f, 42f);
+                DrawCard(target, new Color(0.045f, 0.07f, 0.063f, 0.88f));
+                GUI.Label(new Rect(target.x + 10f, target.y + 3f, 154f, 17f), game.CombatTargetName, smallStyle);
+                GUI.Label(new Rect(target.x + 158f, target.y + 3f, 68f, 17f), game.CombatTargetHealthText, rightSmallStyle);
+                DrawRect(new Rect(target.x + 10f, target.y + 24f, target.width - 20f, 8f), new Color(0.015f, 0.025f, 0.022f));
+                DrawRect(new Rect(target.x + 11f, target.y + 25f, (target.width - 22f) * game.CombatTargetHealthFraction, 6f), new Color(0.78f, 0.34f, 0.31f));
             }
             if (GameplayInputAllowed) DrawCrosshair();
-
+            if (GameplayInputAllowed && !game.BuildMode && game.HuntStreak >= 2) DrawCombatStreak();
             string prompt = game.CurrentInteractionPrompt;
             if (!string.IsNullOrEmpty(prompt) && GameplayInputAllowed)
             {
-                Rect promptRect = new Rect(Screen.width * 0.5f - 210, Screen.height * 0.73f, 420, 38);
-                DrawCard(promptRect, new Color(0.07f, 0.11f, 0.09f, 0.9f));
-                GUI.Label(promptRect, prompt, centeredStyle);
+                Rect promptRect = new Rect(Screen.width * 0.5f - 220f, Screen.height * 0.72f, 440f, 40f);
+                DrawActionPrompt(promptRect, prompt);
             }
             if (game.BuildMode && GameplayInputAllowed)
             {
-                Rect build = new Rect(Screen.width * 0.5f - 220, Screen.height * 0.78f, 440, 30);
-                string preview = game.BuildPreviewValid ? "READY TO PLACE" : "BLOCKED SPACE";
-                GUI.Label(build, "BUILD  ·  " + preview + "   ·   T snap   ·   R rotate   ·   click place   ·   B cancel", centeredStyle);
-            }
-            if (!string.IsNullOrEmpty(game.NoticeText))
+                float buildWidth = Mathf.Min(420f, Screen.width - 32f);
+                Rect build = new Rect((Screen.width - buildWidth) * 0.5f, Screen.height * 0.60f, buildWidth, 32f);
+                Color state = game.BuildPreviewValid ? Moss : new Color(0.78f, 0.37f, 0.31f);
+                DrawCard(build, new Color(0.055f, 0.085f, 0.075f, 0.88f));
+                DrawRect(new Rect(build.x, build.y, 3f, build.height), state);
+                GUI.Label(new Rect(build.x + 7f, build.y + 1f, build.width - 14f, build.height - 2f), game.BuildPreviewReason, centeredStyle);
+            }            if (!string.IsNullOrEmpty(game.NoticeText))
             {
                 float width = Mathf.Min(570, Screen.width - 32);
-                Rect notice = new Rect((Screen.width - width) * 0.5f, Screen.height - 86, width, 42);
-                DrawCard(notice, new Color(0.07f, 0.11f, 0.09f, 0.94f));
-                GUI.Label(notice, game.NoticeText, centeredStyle);
+                Rect notice = new Rect((Screen.width - width) * 0.5f, Screen.height - 142f, width, 38f);
+                DrawCard(notice, new Color(0.055f, 0.085f, 0.075f, 0.96f));
+                int iconA = game.NoticeResourceIconA;
+                int iconB = game.NoticeResourceIconB;
+                if (iconA >= 0 && resourceSprites != null && iconA < resourceSprites.Length)
+                {
+                    DrawRect(new Rect(notice.x, notice.y, 3f, notice.height), Moss);
+                    if (resourceSprites[iconA] != null) GUI.DrawTexture(new Rect(notice.x + 10f, notice.y + 8f, 22f, 22f), resourceSprites[iconA].texture, ScaleMode.ScaleToFit, true);
+                    float textOffset = 40f;
+                    if (iconB >= 0 && iconB < resourceSprites.Length)
+                    {
+                        if (resourceSprites[iconB] != null) GUI.DrawTexture(new Rect(notice.x + 34f, notice.y + 8f, 22f, 22f), resourceSprites[iconB].texture, ScaleMode.ScaleToFit, true);
+                        textOffset = 64f;
+                    }
+                    GUI.Label(new Rect(notice.x + textOffset, notice.y + 1f, notice.width - textOffset - 8f, notice.height - 2f), game.NoticeText, promptStyle);
+                }
+                else GUI.Label(notice, game.NoticeText, centeredStyle);
             }
-            DrawRect(new Rect(0, Screen.height - 30, Screen.width, 30), new Color(Ink.r, Ink.g, Ink.b, 0.88f));
+
+            if (GameplayInputAllowed && !game.BuildMode)
+            {
+                DrawSpellHotbar();
+                DrawTonicQuickSlot();
+            }
+            float controlsWidth = Mathf.Min(Screen.width - 32f, 1240f);
+            Rect controlsRect = new Rect((Screen.width - controlsWidth) * 0.5f, Screen.height - 28f, controlsWidth, 22f);
+            DrawCard(controlsRect, new Color(Ink.r, Ink.g, Ink.b, 0.9f));
             string controls = game.BuildMode
-                ? "WASD move   ·   T snap   ·   R rotate   ·   Left click place   ·   B cancel"
-                : "WASD move   ·   Mouse look   ·   Left click attack   ·   Right click / Q spell   ·   Space jump   ·   F gather   ·   E interact   ·   B build   ·   H tonic   ·   M map";
-            GUI.Label(new Rect(18, Screen.height - 27, Screen.width - 36, 23), controls, smallStyle);
+                ? "T  GRID SNAP " + (game.BuildSnapEnabled ? "ON" : "OFF") + "     ·     R  ROTATE     ·     LEFT CLICK  PLACE     ·     B  EXIT BUILD"
+                : Screen.width < 900
+                    ? "WASD MOVE · SHIFT RUN · ALT DODGE · CLICK ATTACK · Q SPELL · E USE · I PACK · F1 HELP"
+                    : "WASD MOVE · SHIFT SPRINT · ALT DODGE · LEFT CLICK ATTACK · Q / RIGHT CLICK SPELL · F GATHER · E INTERACT · I PACK · J JOURNAL · C CRAFT · M MAP · F1 HELP";
+            GUI.Label(controlsRect, controls, smallCenteredStyle);
             DrawMinimap();
-            if (game.IsHurt) DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.76f, 0.15f, 0.11f, 0.15f));
+            if (game.IsHurt) DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.76f, 0.15f, 0.11f, 0.14f));
+            if (GameplayInputAllowed && game.DamageDirectionFraction > 0f) DrawDamageDirectionIndicator();
+            if (game.Player != null && game.Player.IsInvulnerable)
+            {
+                Color dodgeGlow = new Color(0.42f, 0.96f, 0.83f, 0.78f);
+                DrawRect(new Rect(0, 0, Screen.width, 3f), dodgeGlow);
+                DrawRect(new Rect(0, Screen.height - 3f, Screen.width, 3f), dodgeGlow);
+                DrawRect(new Rect(0, 0, 3f, Screen.height), dodgeGlow);
+                DrawRect(new Rect(Screen.width - 3f, 0, 3f, Screen.height), dodgeGlow);
+            }
             if (!string.IsNullOrEmpty(panel)) DrawPanel();
         }
 
+        private void DrawHudResource(Rect rect, int icon, int amount, string label)
+        {
+            DrawCard(rect, Card);
+            if (icon >= 0 && resourceSprites != null && icon < resourceSprites.Length && resourceSprites[icon] != null)
+                GUI.DrawTexture(new Rect(rect.x + (rect.width - 20f) * 0.5f, rect.y + 7f, 20f, 20f), resourceSprites[icon].texture, ScaleMode.ScaleToFit, true);
+            else
+            {
+                Vector2 coin = new Vector2(rect.x + rect.width * 0.5f, rect.y + 17f);
+                DrawDisc(coin, 8f, Gold);
+                DrawDisc(coin, 5f, new Color(0.45f, 0.28f, 0.1f));
+            }
+            GUI.Label(new Rect(rect.x + 2f, rect.y + 27f, rect.width - 4f, 19f), amount.ToString(), bodyStyle);
+            GUI.Label(new Rect(rect.x + 2f, rect.y + 45f, rect.width - 4f, 14f), label, smallCenteredStyle);
+        }
+
+        private void DrawTrailQuickCard()
+        {
+            GetCurrentTrail(out string objective, out string detail, out string action, out string target);
+            float width = Mathf.Min(330f, Screen.width - 32f);
+            Rect card = new Rect(16f, 86f, width, 40f);
+            DrawCard(card, new Color(0.045f, 0.07f, 0.063f, 0.91f));
+            DrawRect(new Rect(card.x, card.y, 3f, card.height), Moss);
+            GUI.Label(new Rect(card.x + 10f, card.y + 2f, 42f, 16f), "TRAIL", smallStyle);
+            Rect journalKey = new Rect(card.x + 10f, card.y + 19f, 20f, 16f);
+            DrawRect(journalKey, Gold);
+            GUI.Label(journalKey, "J", keyCapStyle);
+            GUI.Label(new Rect(card.x + 56f, card.y + 3f, card.width - 66f, card.height - 6f), objective, bodyStyle);
+        }
+
+        private void DrawTonicQuickSlot()
+        {
+            if (game.Character == null) return;
+            int tonics = game.Character.inventory.tonics;
+            Rect slot = new Rect(16f, Screen.height - 83f, 146f, 50f);
+            DrawCard(slot, new Color(0.07f, 0.11f, 0.095f, 0.96f));
+            DrawRect(new Rect(slot.x, slot.y, 3f, slot.height), tonics > 0 ? new Color(0.73f, 0.53f, 0.87f) : new Color(Muted.r, Muted.g, Muted.b, 0.38f));
+            Rect key = new Rect(slot.x + 8f, slot.y + 13f, 24f, 24f);
+            DrawRect(key, Gold);
+            GUI.Label(key, "H", keyCapStyle);
+            Color bottle = tonics > 0 ? new Color(0.75f, 0.53f, 0.9f) : new Color(0.35f, 0.36f, 0.35f);
+            DrawRect(new Rect(slot.x + 39f, slot.y + 8f, 12f, 6f), Color.Lerp(bottle, Color.white, 0.12f));
+            DrawRect(new Rect(slot.x + 37f, slot.y + 14f, 16f, 23f), bottle);
+            DrawRect(new Rect(slot.x + 39f, slot.y + 24f, 12f, 10f), Color.Lerp(bottle, new Color(0.96f, 0.75f, 0.46f), 0.36f));
+            DrawRect(new Rect(slot.x + 40f, slot.y + 16f, 2f, 5f), new Color(1f, 1f, 1f, 0.68f));
+            GUI.Label(new Rect(slot.x + 61f, slot.y + 5f, 77f, 18f), "FIELD TONIC", smallStyle);
+            GUI.Label(new Rect(slot.x + 61f, slot.y + 23f, 77f, 20f), tonics > 0 ? "× " + tonics + " READY" : "NONE · BREW", smallStyle);
+        }
+
+        private void DrawSpellHotbar()
+        {
+            int slots = Mathf.Clamp(game.SpellCount, 1, 7);
+            float gap = 6f;
+            float slotWidth = Mathf.Min(82f, (Screen.width - 32f - gap * (slots - 1)) / slots);
+            float height = 50f;
+            float total = slots * slotWidth + (slots - 1) * gap;
+            float x = (Screen.width - total) * 0.5f;
+            float y = Screen.height - height - 35f;
+            for (int i = 0; i < slots; i++)
+            {
+                Rect slot = new Rect(x + i * (slotWidth + gap), y, slotWidth, height);
+                bool learned = i < game.SpellCount;
+                bool active = learned && game.IsSelectedSpell(i);
+                DrawCard(slot, active ? new Color(0.22f, 0.31f, 0.25f, 0.98f) : new Color(0.07f, 0.11f, 0.095f, 0.96f));
+                DrawRect(new Rect(slot.x, slot.y, slot.width, active ? 3f : 1f), active ? Gold : new Color(Moss.r, Moss.g, Moss.b, 0.5f));
+                GUI.Label(new Rect(slot.x + 5f, slot.y + 3f, 20f, 16f), (i + 1).ToString(), smallStyle);
+                if (learned)
+                {
+                    Color glow = SpellColor(i);
+                    DrawDisc(new Vector2(slot.x + 17f, slot.y + 27f), 5f, glow);
+                    string name = GameManager.SpellLabel(game.SpellAt(i));
+                    if (name.Length > 9) name = name.Substring(0, 8) + "…";
+                    GUI.Label(new Rect(slot.x + 27f, slot.y + 14f, slot.width - 30f, 30f), name, smallCenteredStyle);
+                    if (GUI.Button(slot, GUIContent.none, GUIStyle.none)) game.SelectSpell(i);
+                }
+                else
+                {
+                    GUI.Label(new Rect(slot.x + 4f, slot.y + 16f, slot.width - 8f, 28f), "LEARN A SPELL", smallCenteredStyle);
+                    if (GUI.Button(slot, GUIContent.none, GUIStyle.none)) TogglePanel("grimoire");
+                }
+            }
+        }
+
+        private Color SpellColor(int index)
+        {
+            switch (index % 5)
+            {
+                case 0: return new Color(1f, 0.49f, 0.25f);
+                case 1: return new Color(0.42f, 0.72f, 1f);
+                case 2: return new Color(0.68f, 0.92f, 0.43f);
+                case 3: return new Color(0.8f, 0.58f, 1f);
+                default: return new Color(1f, 0.79f, 0.38f);
+            }
+        }
+        private void DrawActionPrompt(Rect rect, string prompt)
+        {
+            DrawCard(rect, new Color(0.055f, 0.085f, 0.075f, 0.96f));
+            string key = string.Empty;
+            string action = prompt;
+            if (prompt.StartsWith("E   ")) { key = "E"; action = prompt.Substring(4); }
+            else if (prompt.StartsWith("F   ")) { key = "F"; action = prompt.Substring(4); }
+            if (string.IsNullOrEmpty(key))
+            {
+                GUI.Label(rect, action, centeredStyle);
+                return;
+            }
+            Rect keyRect = new Rect(rect.x + 8f, rect.y + 6f, 30f, rect.height - 12f);
+            DrawRect(keyRect, Gold);
+            GUI.Label(keyRect, key, keyCapStyle);
+            GUI.Label(new Rect(keyRect.xMax + 10f, rect.y + 1f, rect.width - 58f, rect.height - 2f), action, promptStyle);
+        }
+
+        private void DrawDamageDirectionIndicator()
+        {
+            float angle = game.DamageDirectionAngle;
+            float radians = angle * Mathf.Deg2Rad;
+            Vector2 direction = new Vector2(Mathf.Sin(radians), -Mathf.Cos(radians));
+            Vector2 center = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f);
+            float topBoundary = 150f;
+            float bottomBoundary = Mathf.Max(topBoundary + 70f, Screen.height - 170f);
+            float horizontalDistance = Mathf.Abs(direction.x) < 0.001f ? float.MaxValue :
+                (direction.x > 0 ? Screen.width - 30f - center.x : center.x - 30f) / Mathf.Abs(direction.x);
+            float verticalDistance = Mathf.Abs(direction.y) < 0.001f ? float.MaxValue :
+                (direction.y > 0 ? bottomBoundary - center.y : center.y - topBoundary) / Mathf.Abs(direction.y);
+            Vector2 point = center + direction * Mathf.Min(horizontalDistance, verticalDistance);
+            Rect arrow = new Rect(point.x - 18f, point.y - 18f, 36f, 36f);
+            Color previous = GUI.color;
+            Matrix4x4 previousMatrix = GUI.matrix;
+            float pulse = 0.76f + Mathf.Sin(Time.time * 17f) * 0.18f;
+            GUI.color = new Color(1f, 0.32f, 0.22f, game.DamageDirectionFraction * pulse);
+            GUIUtility.RotateAroundPivot(angle, arrow.center);
+            GUI.Label(arrow, "▲", damageArrowStyle);
+            GUI.matrix = previousMatrix;
+            GUI.color = previous;
+        }
+
+        private void DrawCombatStreak()
+        {
+            int streak = game.HuntStreak;
+            int bonus = Mathf.Clamp(streak - 1, 0, 5);
+            float width = Mathf.Min(270f, Screen.width - 32f);
+            Rect card = new Rect((Screen.width - width) * 0.5f, Screen.height * 0.5f + 20f, width, 32f);
+            DrawCard(card, new Color(0.055f, 0.105f, 0.083f, 0.94f));
+            GUI.Label(new Rect(card.x + 6f, card.y + 2f, card.width - 12f, 22f),
+                "HUNT ×" + streak + "   ·   +" + bonus + " coins   ·   +" + (bonus * 2) + " XP", smallCenteredStyle);
+            DrawRect(new Rect(card.x + 8f, card.yMax - 3f, card.width - 16f, 2f), new Color(0.02f, 0.035f, 0.03f));
+            DrawRect(new Rect(card.x + 8f, card.yMax - 3f, (card.width - 16f) * game.HuntStreakFraction, 2f), Gold);
+        }
         private void DrawCrosshair()
         {
             float x = Screen.width * 0.5f;
             float y = Screen.height * 0.5f;
-            DrawRect(new Rect(x - 1, y - 8, 2, 5), Gold);
-            DrawRect(new Rect(x - 1, y + 3, 2, 5), Gold);
-            DrawRect(new Rect(x - 8, y - 1, 5, 2), Gold);
-            DrawRect(new Rect(x + 3, y - 1, 5, 2), Gold);
+            Color reticle = game.Player != null && game.Player.IsInvulnerable ? new Color(0.42f, 0.96f, 0.83f) : Gold;
+            DrawRect(new Rect(x - 1, y - 8, 2, 5), reticle);
+            DrawRect(new Rect(x - 1, y + 3, 2, 5), reticle);
+            DrawRect(new Rect(x - 8, y - 1, 5, 2), reticle);
+            DrawRect(new Rect(x + 3, y - 1, 5, 2), reticle);
+            float hit = game.CombatHitFraction;
+            if (hit > 0f)
+            {
+                Color confirm = game.CombatKillMarkerActive ? new Color(0.54f, 1f, 0.72f, Mathf.Clamp01(hit * 1.5f)) : new Color(1f, 0.93f, 0.72f, hit);
+                float spread = 6f + (1f - hit) * 3f;
+                DrawRotatedRect(new Rect(x - spread - 1f, y - spread - 3f, 2f, 6f), confirm, -45f);
+                DrawRotatedRect(new Rect(x + spread - 1f, y - spread - 3f, 2f, 6f), confirm, 45f);
+                DrawRotatedRect(new Rect(x - spread - 1f, y + spread - 3f, 2f, 6f), confirm, 45f);
+                DrawRotatedRect(new Rect(x + spread - 1f, y + spread - 3f, 2f, 6f), confirm, -45f);
+            }
+        }
+
+        private void DrawRotatedRect(Rect rect, Color color, float angle)
+        {
+            Matrix4x4 previous = GUI.matrix;
+            GUIUtility.RotateAroundPivot(angle, rect.center);
+            DrawRect(rect, color);
+            GUI.matrix = previous;
         }
 
         private void DrawPanel()
         {
             DrawRect(new Rect(0, 0, Screen.width, Screen.height), new Color(0.015f, 0.025f, 0.021f, 0.66f));
-            float width = Mathf.Min(panel == "vendor" ? 610 : panel == "map" ? 840 : 570, Screen.width - 30);
+            float width = Mathf.Min(panel == "vendor" ? 610 : panel == "map" ? 840 : panel == "journal" ? 680 : panel == "help" ? 650 : 570, Screen.width - 30);
             float height = Mathf.Min(Screen.height - 50, panel == "pause" ? 480 : 720);
             Rect rect = new Rect((Screen.width - width) * 0.5f, (Screen.height - height) * 0.5f, width, height);
             DrawCard(rect, Panel);
@@ -427,6 +707,7 @@ namespace MosslightFrontier
             GUI.Label(new Rect(rect.x + 22, rect.y + 17, width - 80, 33), PanelTitle(), headingStyle);
             if (GUI.Button(new Rect(rect.x + width - 54, rect.y + 14, 34, 32), "×", buttonStyle))
             {
+                SaveSettingsIfDirty();
                 if (panel == "vendor") game.CloseVendor();
                 panel = "";
                 SetCursorMode();
@@ -440,11 +721,14 @@ namespace MosslightFrontier
             GUILayout.BeginVertical();
             switch (panel)
             {
+                case "help": DrawHelpPanel(); break;
                 case "inventory": DrawInventoryPanel(); break;
                 case "craft": DrawCraftPanel(); break;
                 case "skills": DrawSkillsPanel(); break;
                 case "grimoire": DrawGrimoirePanel(); break;
                 case "vendor": DrawVendorPanel(); break;
+                case "journal": DrawJournalPanel(); break;
+                case "settings": DrawSettingsPanel(); break;
                 case "dev": DrawDeveloperPanel(); break;
             }
             GUILayout.EndVertical();
@@ -457,15 +741,190 @@ namespace MosslightFrontier
             if (panel == "craft" && craftingAtStation) return GameManager.StationLabel(stationKind).ToUpperInvariant();
             switch (panel)
             {
+                case "help": return "FIELD GUIDE";
                 case "inventory": return "FIELD PACK";
                 case "craft": return "CAMP CRAFTING";
                 case "skills": return "SKILL TREE";
                 case "grimoire": return "BOUND GRIMOIRE";
                 case "map": return "WORLD MAP";
+                case "journal": return "ADVENTURE JOURNAL";
+                case "settings": return "VIEW & AIM SETTINGS";
                 case "vendor": return "HOLLOWGLEN MARKET";
                 case "dev": return "DEVELOPER TOOLS";
                 default: return "PAUSED";
             }
+        }
+
+        private void DrawSettingsPanel()
+        {
+            GUILayout.Label("Tune the first-person camera for your screen and mouse. Settings are saved on this device.", bodyStyle);
+            GUILayout.Space(18);
+            GUILayout.BeginVertical(cardStyle);
+            GUILayout.Label("MOUSE SENSITIVITY", headingStyle);
+            GUILayout.Label("Lower values make aiming steadier; higher values turn faster.", smallStyle);
+            GUILayout.BeginHorizontal();
+            float nextSensitivity = GUILayout.HorizontalSlider(settingsSensitivity, 0.04f, 0.32f, GUILayout.ExpandWidth(true));
+            GUILayout.Label(settingsSensitivity.ToString("0.00"), bodyStyle, GUILayout.Width(48));
+            GUILayout.EndHorizontal();
+            if (Mathf.Abs(nextSensitivity - settingsSensitivity) > 0.0005f)
+            {
+                settingsSensitivity = nextSensitivity;
+                PlayerPrefs.SetFloat("MosslightFrontier.LookSensitivity", settingsSensitivity);
+                settingsDirty = true;
+                if (game.Player != null) game.Player.SetLookSensitivity(settingsSensitivity);
+            }
+            GUILayout.EndVertical();
+            GUILayout.Space(10);
+            GUILayout.BeginVertical(cardStyle);
+            GUILayout.Label("FIELD OF VIEW", headingStyle);
+            GUILayout.Label("Widen the view to see more of the world around you.", smallStyle);
+            GUILayout.BeginHorizontal();
+            float nextFov = GUILayout.HorizontalSlider(settingsFieldOfView, 60f, 100f, GUILayout.ExpandWidth(true));
+            GUILayout.Label(Mathf.RoundToInt(settingsFieldOfView) + "°", bodyStyle, GUILayout.Width(48));
+            GUILayout.EndHorizontal();
+            if (Mathf.Abs(nextFov - settingsFieldOfView) > 0.05f)
+            {
+                settingsFieldOfView = nextFov;
+                PlayerPrefs.SetFloat("MosslightFrontier.CameraFov", settingsFieldOfView);
+                settingsDirty = true;
+                if (game.MainCamera != null) game.MainCamera.fieldOfView = settingsFieldOfView;
+            }
+            GUILayout.EndVertical();
+            if (settingsDirty && Event.current.type == EventType.MouseUp && Event.current.button == 0) SaveSettingsIfDirty();
+            GUILayout.Space(14);
+            if (GUILayout.Button("Reset view settings", buttonStyle, GUILayout.Height(36)))
+            {
+                settingsSensitivity = 0.12f;
+                settingsFieldOfView = 75f;
+                PlayerPrefs.SetFloat("MosslightFrontier.LookSensitivity", settingsSensitivity);
+                PlayerPrefs.SetFloat("MosslightFrontier.CameraFov", settingsFieldOfView);
+                if (game.Player != null) game.Player.SetLookSensitivity(settingsSensitivity);
+                if (game.MainCamera != null) game.MainCamera.fieldOfView = settingsFieldOfView;
+                PlayerPrefs.Save();
+                settingsDirty = false;
+            }
+            GUILayout.Space(10);
+            if (GUILayout.Button("Return to pause menu", buttonStyle, GUILayout.Height(34)))
+            {
+                SaveSettingsIfDirty();
+                panel = "pause";
+                SetCursorMode();
+            }
+        }
+
+        private void GetCurrentTrail(out string objective, out string detail, out string action, out string target)
+        {
+            CharacterData character = game.Character;
+            ResourceInventory inventory = character.inventory;
+             bool hasWorkbench = IsStationBuilt(StationKind.Workbench);
+            bool hasForge = IsStationBuilt(StationKind.Forge);
+            bool hasArcanum = IsStationBuilt(StationKind.Arcanum);
+            if (!hasWorkbench)
+            {
+                objective = inventory.workbenchKits > 0 ? "Place your field workbench" : "Gather and craft your field workbench";
+                detail = inventory.workbenchKits > 0 ? "Choose a clear, level patch near home, then use E to open its recipes." : "Collect 8 timber and 5 stone. Open crafting to make a workbench kit.";
+                action = inventory.workbenchKits > 0 ? "PLACE WORKBENCH" : "OPEN CAMP CRAFTING";
+                target = inventory.workbenchKits > 0 ? "build_workbench" : "craft";
+            }
+            else if (game.BossesDefeated == 0)
+            {
+                objective = "Find the Rift Gate";
+                detail = "Open the map and track the gate. Boss victories earn skill points and add new pages to your bound grimoire.";
+                action = "OPEN WORLD MAP";
+                target = "map";
+            }
+            else if (character.gunTier == 0)
+            {
+                objective = "Train your revolver";
+                detail = "Spend skill points and gathered metals to upgrade the permanent field revolver in the skill tree.";
+                action = "OPEN SKILL TREE";
+                target = "skills";
+            }
+            else if (!hasForge)
+            {
+                objective = "Build a village forge";
+                detail = "Craft a forge kit at your workbench using 6 timber, 8 stone, and 4 iron.";
+                action = "OPEN CAMP CRAFTING";
+                target = inventory.forgeKits > 0 ? "build_forge" : "craft";
+            }
+            else if (!hasArcanum)
+            {
+                objective = "Build a runesmith altar";
+                detail = "Craft the arcanum kit at a forge: 4 timber, 5 stone, 4 crystal, and 2 amber.";
+                action = "OPEN CAMP CRAFTING";
+                target = inventory.arcanumKits > 0 ? "build_arcanum" : "craft";
+            }
+            else
+            {
+                objective = "Scout beyond the village";
+                detail = "Track new map markers, gather rare materials, and prepare for the next boss tier.";
+                action = "OPEN WORLD MAP";
+                target = "map";
+            }
+        }
+
+        private void DrawJournalPanel()
+        {
+            CharacterData character = game.Character;
+            bool hasWorkbench = IsStationBuilt(StationKind.Workbench);
+            bool hasForge = IsStationBuilt(StationKind.Forge);
+            bool hasArcanum = IsStationBuilt(StationKind.Arcanum);
+            string objective, detail, action, target;
+            GetCurrentTrail(out objective, out detail, out action, out target);
+            GUILayout.Label("A few ideas for your next trip. The wilds are yours to explore in any order.", bodyStyle);
+            GUILayout.Space(9);
+            GUILayout.BeginVertical(cardStyle);
+            GUILayout.Label("CURRENT TRAIL", smallStyle);
+            GUILayout.Label(objective, headingStyle);
+            GUILayout.Label(detail, bodyStyle);
+            GUILayout.Space(8);
+            if (GUILayout.Button(action, primaryStyle, GUILayout.Height(42))) FollowJournalStep(target);
+            GUILayout.EndVertical();
+            GUILayout.Space(11);
+            GUILayout.Label("YOUR MILESTONES", smallStyle);
+            DrawJournalMilestone("FIELD WORKBENCH", "Craft and place a station to unlock recipes.", hasWorkbench);
+            DrawJournalMilestone("FIRST VICTORY", "Defeat the guardian at the Rift Gate.", game.BossesDefeated > 0);
+            DrawJournalMilestone("GUN FRAME", "Upgrade the revolver from the skill tree.", character.gunTier > 0);
+            DrawJournalMilestone("BOUND MAGIC", "Your grimoire contains " + game.SpellCount + " learned spell page(s).", game.SpellCount > 0);
+            DrawJournalMilestone("FORGE & RUNESMITH", "Build advanced stations for stronger gear and magic.", hasForge && hasArcanum);
+            GUILayout.Space(8);
+            GUILayout.Label("J JOURNAL  ·  M MAP  ·  I PACK  ·  C CRAFT  ·  K SKILLS  ·  G GRIMOIRE", smallCenteredStyle);
+        }
+
+        private bool IsStationBuilt(StationKind kind)
+        {
+            if (game.World == null || game.World.buildings == null) return false;
+            for (int i = 0; i < game.World.buildings.Count; i++)
+            {
+                BuildRecord record = game.World.buildings[i];
+                if (record != null && record.kind == BuildKind.Station && record.stationKind == kind) return true;
+            }
+            return false;
+        }
+
+        private void FollowJournalStep(string target)
+        {
+            if (target == "build_workbench" || target == "build_forge" || target == "build_arcanum")
+            {
+                StationKind kind = target == "build_workbench" ? StationKind.Workbench : target == "build_forge" ? StationKind.Forge : StationKind.Arcanum;
+                game.BeginStationBuild(kind);
+                if (game.BuildMode) { panel = ""; SetCursorMode(); }
+                return;
+            }
+            TogglePanel(target);
+        }
+
+        private void DrawJournalMilestone(string title, string detail, bool complete)
+        {
+            GUILayout.BeginHorizontal(cardStyle, GUILayout.MinHeight(58));
+            Rect accent = GUILayoutUtility.GetRect(4f, 44f, GUILayout.Width(4f), GUILayout.Height(44f));
+            DrawRect(accent, complete ? Moss : Gold);
+            GUILayout.BeginVertical();
+            GUILayout.Label(title + (complete ? "  ·  COMPLETE" : ""), headingStyle);
+            GUILayout.Label(detail, smallStyle);
+            GUILayout.EndVertical();
+            GUILayout.EndHorizontal();
+            GUILayout.Space(6);
         }
 
         private void DrawDeveloperPanel()
@@ -483,7 +942,7 @@ namespace MosslightFrontier
             if (GUILayout.Button("RETURN TO HOLLOWGLEN WAYSTONE", primaryStyle, GUILayout.Height(48)))
                 game.TeleportHome();
             GUILayout.Space(10);
-            GUILayout.Label("The developer menu stays available with F3. Returning home saves your current world position first.", smallStyle);
+            GUILayout.Label("The developer menu stays available with F3. Returning home records the waystone as your save point.", smallStyle);
         }
 
         private void DrawPauseContents(Rect rect)
@@ -497,19 +956,42 @@ namespace MosslightFrontier
                 SetCursorMode();
             }
             GUILayout.Space(10);
+            if (GUILayout.Button("View and aim settings", buttonStyle, GUILayout.Height(40))) TogglePanel("settings");
+            GUILayout.Space(8);
             if (GUILayout.Button("Save and return to character selection", buttonStyle, GUILayout.Height(44))) game.ReturnToMenu();
             GUILayout.Space(16);
-            GUILayout.Label("WASD move  ·  Mouse look  ·  Left click attack  ·  Right click spell  ·  Space jump", smallStyle);
-            GUILayout.Label("E interact  ·  F gather  ·  B build  ·  H tonic  ·  1–4 spell pages", smallStyle);
+            GUILayout.Label("WASD move  ·  Shift sprint  ·  Mouse look  ·  Left click attack  ·  Right click spell  ·  Space jump  ·  Left Alt dodge", smallStyle);
+            GUILayout.Label("E interact  ·  F gather  ·  B build  ·  H tonic  ·  J journal  ·  1–7 spell pages", smallStyle);
             GUILayout.EndArea();
         }
 
+        private void DrawHelpPanel()
+        {
+            GUILayout.Label("A quick field guide for the frontier. Press F1 again or Esc to return to play.", bodyStyle);
+            GUILayout.Space(10);
+            HelpCard("MOVE", "WASD move  ·  Mouse look  ·  Shift sprint  ·  Left Alt dodge  ·  Space jump");
+            HelpCard("FIGHT", "Left click attack  ·  Q or right click cast  ·  1–7 select a spell  ·  H drink a tonic");
+            HelpCard("EXPLORE", "F gather nearby resources  ·  E talk, loot, or use a station  ·  M view your map");
+            HelpCard("BUILD", "B enter build mode  ·  T toggle grid snap  ·  R rotate  ·  Left click place");
+            HelpCard("GROW STRONGER", "I or Tab pack  ·  C craft  ·  K skill tree  ·  G bound grimoire  ·  J journal");
+            HelpCard("YOUR JOURNEY", "Boss dens appear on the map. Each victory raises the next challenge. Hollowglen is safe; its altar is your return point after defeat.");
+        }
+
+        private void HelpCard(string title, string detail)
+        {
+            GUILayout.BeginVertical(cardStyle);
+            GUILayout.Label(title, headingStyle);
+            GUILayout.Label(detail, bodyStyle);
+            GUILayout.EndVertical();
+            GUILayout.Space(7);
+        }
         private void DrawInventoryPanel()
         {
             CharacterData character = game.Character;
             ResourceInventory inv = character.inventory;
             GUILayout.Label(character.name + "   ·   Level " + character.level, headingStyle);
-            GUILayout.Label("" + character.experience + " experience  ·  " + character.skillPoints + " skill points  ·  " + character.coins + " coins", smallStyle);
+            string experienceText = game.ExperienceForNextLevel == 0 ? "MAX LEVEL" : game.ExperienceInCurrentLevel + " / " + game.ExperienceForNextLevel + " XP TO NEXT LEVEL";
+            GUILayout.Label(experienceText + "  ·  " + character.skillPoints + " skill points  ·  " + character.coins + " coins", smallStyle);
             GUILayout.Space(13);
             GUILayout.Label("GATHERED MATERIALS", smallStyle);
             GUILayout.Space(5);
@@ -590,7 +1072,7 @@ namespace MosslightFrontier
             DrawRect(new Rect(box.x + 40, box.y + 19, 8, 17), tint);
             DrawRect(new Rect(box.x + 20, box.y + 42, 7, 10), Color.Lerp(tint, Color.black, 0.2f));
             DrawRect(new Rect(box.x + 31, box.y + 42, 7, 10), Color.Lerp(tint, Color.black, 0.2f));
-            DrawRect(new Rect(box.x + 27, box.y + 22, 5, 14), new Color(0.91f, 0.7f, 0.39f));
+            DrawRect(new Rect(box.x + 27, box.y + 22, 5, 14), new Color(0.94f, 0.73f, 0.38f));
         }
 
         private void DrawResourceCard(int icon, string title, int amount)
@@ -704,6 +1186,29 @@ namespace MosslightFrontier
                 foreach (Texture2D texture in resourceIcons) if (texture != null) Destroy(texture);
         }
 
+        private string MissingMaterials(ResourceInventory cost)
+        {
+            ResourceInventory have = game.Character.inventory;
+            string missing = string.Empty;
+            AppendShortfall(ref missing, "timber", have.timber, cost.timber);
+            AppendShortfall(ref missing, "stone", have.stone, cost.stone);
+            AppendShortfall(ref missing, "iron", have.iron, cost.iron);
+            AppendShortfall(ref missing, "crystal", have.crystal, cost.crystal);
+            AppendShortfall(ref missing, "fiber", have.fiber, cost.fiber);
+            AppendShortfall(ref missing, "copper", have.copper, cost.copper);
+            AppendShortfall(ref missing, "coal", have.coal, cost.coal);
+            AppendShortfall(ref missing, "amber", have.amber, cost.amber);
+            AppendShortfall(ref missing, "mooncap", have.mooncap, cost.mooncap);
+            return missing;
+        }
+
+        private void AppendShortfall(ref string missing, string resource, int have, int need)
+        {
+            int shortfall = Mathf.Max(0, need - have);
+            if (shortfall == 0) return;
+            if (missing.Length > 0) missing += " · ";
+            missing += shortfall + " " + resource;
+        }
         private void DrawCraftPanel()
         {
             ResourceInventory inv = game.Character.inventory;
@@ -750,12 +1255,27 @@ namespace MosslightFrontier
             GUILayout.Label("After placing a kit, stand close and press E. Build previews snap to the ground; use T to toggle the 1 m grid and R to rotate.", smallStyle);
         }
 
+        private bool CanCraftStationKitNow(StationKind kind)
+        {
+            ResourceInventory cost = kind == StationKind.Workbench ?
+                new ResourceInventory { timber = 8, stone = 5 } : kind == StationKind.Forge ?
+                new ResourceInventory { timber = 6, stone = 8, iron = 4 } :
+                new ResourceInventory { timber = 4, stone = 5, crystal = 4, amber = 2 };
+            bool prerequisite = kind == StationKind.Workbench || kind == StationKind.Forge && game.HasNearbyStation(StationKind.Workbench) || kind == StationKind.Arcanum && game.HasNearbyStation(StationKind.Forge);
+            return prerequisite && game.CanAfford(cost);
+        }
+
         private void StationKitCard(string title, string cost, StationKind kind, int ready)
         {
             GUILayout.BeginVertical(cardStyle);
             GUILayout.Label(title, headingStyle);
             GUILayout.Label(cost, smallStyle);
-            if (GUILayout.Button("Craft kit", buttonStyle, GUILayout.Height(34))) game.CraftStationKit(kind);
+            bool prerequisite = kind == StationKind.Workbench || kind == StationKind.Forge && game.HasNearbyStation(StationKind.Workbench) || kind == StationKind.Arcanum && game.HasNearbyStation(StationKind.Forge);
+            bool canCraft = CanCraftStationKitNow(kind);
+            GUI.enabled = canCraft;
+            string craftLabel = canCraft ? "Craft kit" : !prerequisite ? "Build the previous station first" : "Need " + MissingMaterials(kind == StationKind.Workbench ? new ResourceInventory { timber = 8, stone = 5 } : kind == StationKind.Forge ? new ResourceInventory { timber = 6, stone = 8, iron = 4 } : new ResourceInventory { timber = 4, stone = 5, crystal = 4, amber = 2 });
+            if (GUILayout.Button(craftLabel, canCraft ? primaryStyle : buttonStyle, GUILayout.Height(36)) && canCraft) game.CraftStationKit(kind);
+            GUI.enabled = true;
             if (ready > 0 && GUILayout.Button("Place kit  ·  " + ready + " ready", primaryStyle, GUILayout.Height(36)))
             {
                 game.BeginStationBuild(kind);
@@ -764,19 +1284,47 @@ namespace MosslightFrontier
             GUILayout.EndVertical();
             GUILayout.Space(8);
         }
+        private ResourceInventory GetRecipeCost(string recipe)
+        {
+            switch (recipe)
+            {
+                case "wall": return new ResourceInventory { timber = 3, stone = 2, copper = 1 };
+                case "wood_sword": return new ResourceInventory { timber = 5, fiber = 3 };
+                case "hunter_bow": return new ResourceInventory { timber = 5, fiber = 4, copper = 1 };
+                case "leather_armor": return new ResourceInventory { timber = 2, fiber = 9 };
+                case "iron_sword": return new ResourceInventory { iron = 6, timber = 2, copper = 1 };
+                case "war_axe": return new ResourceInventory { iron = 8, timber = 3, coal = 2 };
+                case "iron_armor": return new ResourceInventory { iron = 12, coal = 4, fiber = 3 };
+                case "ward": return new ResourceInventory { stone = 2, crystal = 2, amber = 1 };
+                case "tonic": return new ResourceInventory { fiber = 2, mooncap = 1 };
+                case "starblade": return new ResourceInventory { iron = 4, crystal = 6, amber = 2 };
+                case "aether_armor": return new ResourceInventory { crystal = 5, amber = 4, fiber = 6 };
+                default: return new ResourceInventory();
+            }
+        }
+
+        private bool IsRecipeAlreadyOwned(string recipe)
+        {
+            return recipe.EndsWith("_armor") ? game.Character.ownedArmors.Contains(recipe) : recipe != "wall" && recipe != "ward" && recipe != "tonic" && game.Character.ownedWeapons.Contains(recipe);
+        }
 
         private void StationRecipe(string title, string cost, string recipe)
         {
             GUILayout.BeginVertical(cardStyle);
             GUILayout.Label(title, headingStyle);
             GUILayout.Label(cost, smallStyle);
-            if (GUILayout.Button("Craft " + title, buttonStyle, GUILayout.Height(35)))
+            bool owned = IsRecipeAlreadyOwned(recipe);
+            bool canCraft = !owned && game.CanAfford(GetRecipeCost(recipe));
+            GUI.enabled = canCraft;
+            string action = owned ? "Already crafted · in your pack" : canCraft ? "Craft " + title : "Need " + MissingMaterials(GetRecipeCost(recipe));
+            if (GUILayout.Button(action, canCraft ? primaryStyle : buttonStyle, GUILayout.Height(36)) && canCraft)
             {
                 if (recipe == "wall") game.CraftWall();
                 else if (recipe == "ward") game.CraftWard();
                 else if (recipe == "tonic") game.CraftTonic();
                 else game.CraftEquipment(recipe);
             }
+            GUI.enabled = true;
             GUILayout.EndVertical();
             GUILayout.Space(8);
         }
@@ -856,6 +1404,9 @@ namespace MosslightFrontier
                 case "Aegis": return "Restore health with a brief protective ward.";
                 case "Stormcall": return "Call lightning onto the ground beneath your aim.";
                 case "Froststep": return "Move quickly for a short time to reposition.";
+                case "VerdantSnare": return "Raise a ring of living thorns that damages enemies around your aim.";
+                case "EchoingArcs": return "Release three rune shards in a bright, piercing volley.";
+                case "Cometfall": return "Call a blazing crystal down onto a wide area.";
                 default: return "A page from your bound grimoire.";
             }
         }
@@ -869,6 +1420,9 @@ namespace MosslightFrontier
             {
                 ShopOffer("Stormcall", "A lightning strike for your grimoire.", 16, "spell_stormcall", !game.Character.learnedSpells.Contains("Stormcall"));
                 ShopOffer("Froststep", "A quick movement spell for dangerous fights.", 18, "spell_froststep", !game.Character.learnedSpells.Contains("Froststep"));
+                ShopOffer("Verdant Snare", "A ring of animated roots that damages nearby enemies.", 20, "spell_verdant", !game.Character.learnedSpells.Contains("VerdantSnare"));
+                ShopOffer("Echoing Arcs", "Three bright rune shots released in a rapid volley.", 22, "spell_echoing", !game.Character.learnedSpells.Contains("EchoingArcs"));
+                ShopOffer("Cometfall", "A blazing falling star with a wide impact.", 25, "spell_cometfall", !game.Character.learnedSpells.Contains("Cometfall"));
             }
             else if (vendorKind == NpcKind.Apothecary)
             {
@@ -917,8 +1471,9 @@ namespace MosslightFrontier
             GUILayout.BeginVertical(cardStyle);
             GUILayout.Label(title, headingStyle);
             GUILayout.Label(detail, smallStyle);
-            string action = available ? "Buy   ·   " + price + " coins" : "Already learned";
-            GUI.enabled = available && game.Character.coins >= price;
+            bool canAfford = game.Character.coins >= price;
+            string action = !available ? "Already learned" : canAfford ? "Buy   ·   " + price + " coins" : "Need " + (price - game.Character.coins) + " more coins";
+            GUI.enabled = available && canAfford;
             if (GUILayout.Button(action, GUI.enabled ? primaryStyle : buttonStyle, GUILayout.Height(34)) && GUI.enabled) game.BuyOffer(offerId);
             GUI.enabled = true;
             GUILayout.EndVertical();
@@ -1043,7 +1598,8 @@ namespace MosslightFrontier
         {
             if (game.Player == null || game.World == null) return;
             float size = Mathf.Clamp(Screen.height * 0.21f, 118f, 184f);
-            Rect rect = new Rect(Screen.width - size - 16f, Screen.height - size - 42f, size, size);
+            float bottomClearance = GameplayInputAllowed && !game.BuildMode ? 103f : 42f;
+            Rect rect = new Rect(Screen.width - size - 16f, Screen.height - size - bottomClearance, size, size);
             Color backing = new Color(0.055f, 0.085f, 0.07f, 0.88f);
             DrawCard(rect, backing);
 

@@ -26,6 +26,7 @@ namespace MosslightFrontier
         public BuildKind BuildModeKind { get; private set; }
         public StationKind BuildStationKind { get; private set; }
         public bool BuildPreviewValid { get; private set; }
+        public string BuildPreviewReason { get; private set; } = "Aim at open ground";
         public bool BuildSnapEnabled { get; private set; } = true;
         public float BuildRotation { get; private set; }
         public string Notice { get; private set; }
@@ -38,7 +39,18 @@ namespace MosslightFrontier
         private float spellTimer;
         private float saveTimer;
         private float noticeTimer;
+        private int noticeResourceIconA = -1;
+        private int noticeResourceIconB = -1;
         private float hurtFlash;
+        private float damageDirectionTimer;
+        private float damageDirectionAngle;
+        private float combatHitTimer;
+        private float combatKillTimer;
+        private int huntStreak;
+        private float huntStreakTimer;
+        private float combatTargetScanTimer;
+        private EnemyActor combatTargetEnemy;
+        private BossActor combatTargetBoss;
         private float interactionPromptTimer;
         private string interactionPrompt;
         private Transform worldRoot;
@@ -58,6 +70,7 @@ namespace MosslightFrontier
         private readonly List<NpcActor> villageResidents = new List<NpcActor>();
         private float residentCheckTimer;
         private readonly Dictionary<string, MapMarker> discoveredMarkers = new Dictionary<string, MapMarker>();
+        private readonly HashSet<string> visitedLandmarkIds = new HashSet<string>();
         private readonly List<MapMarker> mapMarkerCache = new List<MapMarker>();
         private float mapMarkerCacheTime = -10f;
         private static Material skyMaterial;
@@ -124,6 +137,19 @@ namespace MosslightFrontier
             RenderSettings.sun = light;
         }
 
+        private void UpdateCombatTarget()
+        {
+            combatTargetEnemy = null;
+            combatTargetBoss = null;
+            if (MainCamera == null || Player == null) return;
+            Ray ray = MainCamera.ViewportPointToRay(new Vector3(0.5f, 0.5f, 0f));
+            if (!Physics.Raycast(ray, out RaycastHit hit, 56f, ~0, QueryTriggerInteraction.Ignore)) return;
+            combatTargetBoss = hit.collider.GetComponentInParent<BossActor>();
+            if (combatTargetBoss != null && combatTargetBoss.health > 0) return;
+            combatTargetBoss = null;
+            combatTargetEnemy = hit.collider.GetComponentInParent<EnemyActor>();
+            if (combatTargetEnemy != null && combatTargetEnemy.health <= 0) combatTargetEnemy = null;
+        }
         private void Update()
         {
             if (!IsPlaying) return;
@@ -147,6 +173,8 @@ namespace MosslightFrontier
                 if (kb.fKey.wasPressedThisFrame) MineNearestNode();
                 if (kb.eKey.wasPressedThisFrame) InteractNearest();
                 if (kb.hKey.wasPressedThisFrame) UseTonic();
+                if (kb.leftAltKey.wasPressedThisFrame && !BuildMode && Player.TryDodge(move)) ShowNotice("Quickstep · brief damage immunity");
+                else if (kb.leftAltKey.wasPressedThisFrame && !BuildMode && !DeveloperFlightActive) ShowNotice("Quickstep recharging · keep moving");
                 if (kb.digit1Key.wasPressedThisFrame) SelectSpell(0);
                 if (kb.digit2Key.wasPressedThisFrame) SelectSpell(1);
                 if (kb.digit3Key.wasPressedThisFrame) SelectSpell(2);
@@ -164,10 +192,14 @@ namespace MosslightFrontier
                 }
             }
             if (gameplayInput && mouse != null) Player.Look(mouse.delta.ReadValue());
-            Player.Move(move, MovementSpeed, kb != null && gameplayInput && kb.spaceKey.wasPressedThisFrame,
+            bool sprinting = kb != null && gameplayInput && !BuildMode && !DeveloperFlightActive && move.sqrMagnitude > 0.01f && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed);
+            float moveSpeed = MovementSpeed * (sprinting ? 1.42f : 1f);
+            Player.Move(move, moveSpeed, kb != null && gameplayInput && kb.spaceKey.wasPressedThisFrame,
                 kb != null && gameplayInput && kb.spaceKey.isPressed, kb != null && gameplayInput && kb.leftCtrlKey.isPressed);
             UpdateWorldStreaming(Player.transform.position);
             UpdateVillageResidents();
+            combatTargetScanTimer -= Time.deltaTime;
+            if (combatTargetScanTimer <= 0f) { combatTargetScanTimer = 0.08f; UpdateCombatTarget(); }
 
             Vector3 cursorWorld = BuildMode ? GetBuildGroundPoint() : GetCursorWorldPoint();
             if (BuildMode) UpdateBuildPreview(cursorWorld);
@@ -187,12 +219,21 @@ namespace MosslightFrontier
 
             if (froststepTimer > 0) { froststepTimer -= Time.deltaTime; if (froststepTimer <= 0) FroststepActive = false; }
             if (noticeTimer > 0) noticeTimer -= Time.deltaTime;
+            if (combatHitTimer > 0) combatHitTimer -= Time.deltaTime;
+            if (combatKillTimer > 0) combatKillTimer -= Time.deltaTime;
+            if (huntStreakTimer > 0f)
+            {
+                huntStreakTimer -= Time.deltaTime;
+                if (huntStreakTimer <= 0f) huntStreak = 0;
+            }
             if (hurtFlash > 0) hurtFlash -= Time.deltaTime;
+            if (damageDirectionTimer > 0) damageDirectionTimer -= Time.deltaTime;
             interactionPromptTimer -= Time.deltaTime;
             if (interactionPromptTimer <= 0)
             {
                 interactionPromptTimer = 0.2f;
                 interactionPrompt = FindInteractionPrompt();
+                DiscoverNearbyLandmarks();
             }
             fireTimer = Mathf.Max(0, fireTimer - Time.deltaTime);
             spellTimer = Mathf.Max(0, spellTimer - Time.deltaTime);
@@ -235,6 +276,8 @@ namespace MosslightFrontier
 
         public void EnterWorld(string characterId, string worldId)
         {
+            huntStreak = 0;
+            huntStreakTimer = 0f;
             Character = SaveData.FindCharacter(characterId);
             World = SaveData.FindWorld(worldId);
             if (Character == null || World == null) return;
@@ -374,15 +417,23 @@ namespace MosslightFrontier
                 Vector3 local = new Vector3(localX, 0, localZ);
                 if (random.Next(3) == 0)
                 {
-                    GameObject rock = MakePrimitive(PrimitiveType.Sphere, "Weathered fieldstone", chunk, local + Vector3.up * 0.32f, new Vector3(0.9f, 0.62f, 0.8f), ColorMat(new Color(0.42f, 0.46f, 0.4f)));
-                    ApplyRockSilhouette(rock, random.Next());
-                    rock.GetComponent<Collider>().enabled = false;
+                    GameObject rock = SpawnPackedModel("rock_small", chunk, local + Vector3.up * 0.04f, Quaternion.Euler(0, (float)random.NextDouble() * 360f, 0), Vector3.one * 0.9f);
+                    if (rock == null)
+                    {
+                        rock = MakePrimitive(PrimitiveType.Sphere, "Weathered fieldstone", chunk, local + Vector3.up * 0.32f, new Vector3(0.9f, 0.62f, 0.8f), ColorMat(new Color(0.42f, 0.46f, 0.4f)));
+                        ApplyRockSilhouette(rock, random.Next());
+                        rock.GetComponent<Collider>().enabled = false;
+                    }
                 }
                 else if (random.Next(2) == 0)
                 {
-                    GameObject log = MakePrimitive(PrimitiveType.Cylinder, "Fallen branch", chunk, local + new Vector3(0, 0.16f, 0), new Vector3(0.16f, 0.82f, 0.16f), bark);
-                    log.transform.localRotation = Quaternion.Euler(0, (float)random.NextDouble() * 360f, 84f);
-                    log.GetComponent<Collider>().enabled = false;
+                    GameObject log = SpawnPackedModel("wooden_log", chunk, local + new Vector3(0, 0.16f, 0), Quaternion.Euler(0, (float)random.NextDouble() * 360f, 84f), Vector3.one * 0.82f);
+                    if (log == null)
+                    {
+                        log = MakePrimitive(PrimitiveType.Cylinder, "Fallen branch", chunk, local + new Vector3(0, 0.16f, 0), new Vector3(0.16f, 0.82f, 0.16f), bark);
+                        log.transform.localRotation = Quaternion.Euler(0, (float)random.NextDouble() * 360f, 84f);
+                        log.GetComponent<Collider>().enabled = false;
+                    }
                 }
                 else
                 {
@@ -457,6 +508,15 @@ namespace MosslightFrontier
                 hut.SetParent(chunk, false);
                 hut.position = site + offset;
                 hut.rotation = Quaternion.Euler(0, house == 0 ? -8f : 13f, 0);
+                GameObject packedHut = SpawnPackedModel(house == 0 ? "house_timber_cottage" : "house_stone_cottage", hut, Vector3.zero, Quaternion.identity, Vector3.one);
+                if (packedHut != null)
+                {
+                    if (house == 0) AddHousePerimeterColliders(hut, 4.4f, 3.52f, 3f, 1.3f, 2.2f, -1f);
+                    else AddHousePerimeterColliders(hut, 4.8f, 3.84f, 3.2f, 1.3f, 2.2f, -1f);
+                    string packedChestId = name + " cottage " + house;
+                    CreateChunkCache(hut, new Vector3(1.42f, 0, -0.8f), packedChestId);
+                    continue;
+                }
                 MakePrimitive(PrimitiveType.Cube, "Stone cottage footing", hut, new Vector3(0, 0.12f, 0), new Vector3(5.4f, 0.24f, 4.2f), timber);
                 MakePrimitive(PrimitiveType.Cube, "Cottage back wall", hut, new Vector3(0, 1.35f, -1.9f), new Vector3(5f, 2.5f, 0.24f), plaster);
                 MakePrimitive(PrimitiveType.Cube, "Cottage west wall", hut, new Vector3(-2.4f, 1.35f, 0), new Vector3(0.24f, 2.5f, 4f), plaster);
@@ -531,20 +591,24 @@ namespace MosslightFrontier
             Transform fire = new GameObject("Stone-ring campfire").transform;
             fire.SetParent(camp, false);
             fire.localPosition = new Vector3(0, 0, 3.35f);
-            Material stones = ColorMat(new Color(0.38f, 0.4f, 0.36f));
-            for (int i = 0; i < 9; i++)
+            GameObject packedCampfire = SpawnPackedModel("campfire", fire, Vector3.zero, Quaternion.identity, Vector3.one);
+            if (packedCampfire == null)
             {
-                float angle = i * Mathf.PI * 2f / 9f;
-                GameObject stone = MakePrimitive(PrimitiveType.Sphere, "Campfire river stone", fire,
-                    new Vector3(Mathf.Cos(angle) * 0.8f, 0.15f, Mathf.Sin(angle) * 0.8f), new Vector3(0.32f, 0.24f, 0.31f), stones);
-                stone.GetComponent<Collider>().enabled = false;
+                Material stones = ColorMat(new Color(0.38f, 0.4f, 0.36f));
+                for (int i = 0; i < 9; i++)
+                {
+                    float angle = i * Mathf.PI * 2f / 9f;
+                    GameObject stone = MakePrimitive(PrimitiveType.Sphere, "Campfire river stone", fire,
+                        new Vector3(Mathf.Cos(angle) * 0.8f, 0.15f, Mathf.Sin(angle) * 0.8f), new Vector3(0.32f, 0.24f, 0.31f), stones);
+                    stone.GetComponent<Collider>().enabled = false;
+                }
+                GameObject logA = MakePrimitive(PrimitiveType.Cylinder, "Charred firewood", fire, new Vector3(0, 0.21f, 0), new Vector3(0.16f, 0.73f, 0.16f), seam);
+                GameObject logB = MakePrimitive(PrimitiveType.Cylinder, "Charred firewood", fire, new Vector3(0, 0.24f, 0), new Vector3(0.16f, 0.73f, 0.16f), seam);
+                logA.transform.localRotation = Quaternion.Euler(0, 0, 81f);
+                logB.transform.localRotation = Quaternion.Euler(0, 0, -79f);
+                logA.GetComponent<Collider>().enabled = false;
+                logB.GetComponent<Collider>().enabled = false;
             }
-            GameObject logA = MakePrimitive(PrimitiveType.Cylinder, "Charred firewood", fire, new Vector3(0, 0.21f, 0), new Vector3(0.16f, 0.73f, 0.16f), seam);
-            GameObject logB = MakePrimitive(PrimitiveType.Cylinder, "Charred firewood", fire, new Vector3(0, 0.24f, 0), new Vector3(0.16f, 0.73f, 0.16f), seam);
-            logA.transform.localRotation = Quaternion.Euler(0, 0, 81f);
-            logB.transform.localRotation = Quaternion.Euler(0, 0, -79f);
-            logA.GetComponent<Collider>().enabled = false;
-            logB.GetComponent<Collider>().enabled = false;
             Material flameMat = ColorMat(new Color(1f, 0.38f, 0.08f), true);
             Transform flame = MakePrimitive(PrimitiveType.Sphere, "Campfire flame", fire, new Vector3(0, 0.7f, 0), new Vector3(0.42f, 0.92f, 0.42f), flameMat).transform;
             flame.GetComponent<Collider>().enabled = false;
@@ -613,6 +677,8 @@ namespace MosslightFrontier
             tree.transform.SetParent(parent, false);
             tree.transform.localPosition = position;
             tree.transform.localRotation = Quaternion.Euler(0, (float)random.NextDouble() * 360f, 0);
+            GameObject packedPine = SpawnPackedModel("tree_pine", parent, position, tree.transform.localRotation, Vector3.one * (height / 5.15f));
+            if (packedPine != null) { Destroy(tree); return; }
             float trunkHeight = height * 0.72f;
             GameObject trunk = MakePrimitive(PrimitiveType.Cylinder, "Rough pine trunk", tree.transform, new Vector3(0, trunkHeight * 0.5f, 0), new Vector3(0.24f, trunkHeight * 0.5f, 0.24f), bark);
             trunk.GetComponent<Collider>().enabled = false;
@@ -641,6 +707,8 @@ namespace MosslightFrontier
             tree.transform.SetParent(parent, false);
             tree.transform.localPosition = position;
             tree.transform.localRotation = Quaternion.Euler(0, (float)random.NextDouble() * 360f, 0);
+            GameObject packedOak = SpawnPackedModel("tree_oak", parent, position, tree.transform.localRotation, Vector3.one * (height / 4.32f));
+            if (packedOak != null) { Destroy(tree); return; }
             float trunkHeight = height * 0.67f;
             GameObject trunk = MakePrimitive(PrimitiveType.Cylinder, "Woodland trunk", tree.transform, new Vector3(0, trunkHeight * 0.5f, 0), new Vector3(0.34f, trunkHeight * 0.5f, 0.34f), bark);
             trunk.GetComponent<Collider>().enabled = false;
@@ -751,12 +819,16 @@ namespace MosslightFrontier
             }
         }
 
-        private void LoadSavedMapMarkers()
+       private void LoadSavedMapMarkers()
         {
             discoveredMarkers.Clear();
+            visitedLandmarkIds.Clear();
             mapMarkerCacheTime = -10f;
             if (Character == null || World == null) return;
             WorldVisitData visit = Character.Visit(World.id);
+            if (visit.visitedLandmarks == null) visit.visitedLandmarks = new List<string>();
+            for (int i = 0; i < visit.visitedLandmarks.Count; i++)
+                if (!string.IsNullOrEmpty(visit.visitedLandmarks[i])) visitedLandmarkIds.Add(visit.visitedLandmarks[i]);
             if (visit.mapMarkers == null) { visit.mapMarkers = new List<string>(); return; }
             for (int i = 0; i < visit.mapMarkers.Count; i++)
             {
@@ -765,6 +837,37 @@ namespace MosslightFrontier
             }
         }
 
+        private void DiscoverNearbyLandmarks()
+        {
+            if (!IsPlaying || Player == null || Character == null || World == null || discoveredMarkers.Count == 0) return;
+            Vector2 playerPosition = new Vector2(Player.transform.position.x, Player.transform.position.z);
+            const float discoveryRadius = 16f;
+            int totalExperience = 0;
+            int totalCoins = 0;
+            int totalLevels = 0;
+            List<string> found = new List<string>();
+            WorldVisitData visit = Character.Visit(World.id);
+            if (visit.visitedLandmarks == null) visit.visitedLandmarks = new List<string>();
+            foreach (KeyValuePair<string, MapMarker> pair in discoveredMarkers)
+            {
+                MapMarker marker = pair.Value;
+                if (marker == null || (marker.kind != MapMarkerKind.Hamlet && marker.kind != MapMarkerKind.Camp) || visitedLandmarkIds.Contains(marker.id)) continue;
+                if ((marker.position - playerPosition).sqrMagnitude > discoveryRadius * discoveryRadius) continue;
+                visitedLandmarkIds.Add(marker.id);
+                visit.visitedLandmarks.Add(marker.id);
+                bool hamlet = marker.kind == MapMarkerKind.Hamlet;
+                totalExperience += hamlet ? 28 : 16;
+                totalCoins += hamlet ? 4 : 2;
+                found.Add(marker.label);
+            }
+            if (found.Count == 0) return;
+            totalLevels = AwardExperience(totalExperience);
+            Character.coins += totalCoins;
+            string reward = "Discovered · " + string.Join(" · ", found.ToArray()) + " · +" + totalExperience + " XP · +" + totalCoins + " coins";
+            if (totalLevels > 0) reward = "LEVEL UP · " + Character.level + " · +" + totalLevels + " skill point(s) · " + reward;
+            ShowNotice(reward);
+            SaveData.Save();
+        }
         private void RegisterMapMarker(string id, MapMarkerKind kind, string label, float x, float z)
         {
             if (discoveredMarkers.ContainsKey(id)) return;
@@ -777,7 +880,6 @@ namespace MosslightFrontier
                 if (visit.mapMarkers == null) visit.mapMarkers = new List<string>();
                 visit.mapMarkers.Add(marker.Serialize());
             }
-            if (IsPlaying) ShowNotice("Discovered \u00b7 " + label);
         }
 
         // ---- Look: sky and ground ---------------------------------------------------------------
@@ -1004,61 +1106,85 @@ namespace MosslightFrontier
         {
             Material rampart = ColorMat(new Color(0.39f, 0.45f, 0.44f));
             Material trim = ColorMat(new Color(0.68f, 0.62f, 0.43f));
-            const int segments = 64;
-            const float radius = 23f;
-            float segmentLength = 2f * Mathf.PI * radius / segments + 0.18f;
-            for (int i = 0; i < segments; i++)
+            GameObject packedWallCheck = Resources.Load<GameObject>("MedievalVillagePack/OBJ/rampart_straight");
+            if (packedWallCheck != null)
             {
-                // Open the north and east gates where the village roads meet the rampart.
-                if (i == 0 || i == 16) continue;
-                float angle = i * 360f / segments * Mathf.Deg2Rad;
-                Vector3 radial = new Vector3(Mathf.Sin(angle), 0, Mathf.Cos(angle));
-                Vector3 tangent = new Vector3(Mathf.Cos(angle), 0, -Mathf.Sin(angle));
-                GameObject section = MakePrimitive(PrimitiveType.Cube, "Hollowglen rampart", worldRoot,
-                    center + radial * radius + Vector3.up * 2.25f, new Vector3(0.82f, 4.5f, segmentLength), rampart);
-                section.transform.rotation = Quaternion.LookRotation(tangent, Vector3.up);
-                if (i % 4 == 2)
+                const int segments = 20;
+                const float radius = 23f;
+                for (int i = 0; i < segments; i++)
                 {
-                    GameObject tower = MakePrimitive(PrimitiveType.Cylinder, "Rampart watchtower", worldRoot,
-                        center + radial * radius + Vector3.up * 2.8f, new Vector3(1.35f, 2.8f, 1.35f), rampart);
-                    GameObject crown = MakePrimitive(PrimitiveType.Cylinder, "Watchtower crown", worldRoot,
-                        center + radial * radius + Vector3.up * 5.25f, new Vector3(1.65f, 0.22f, 1.65f), trim);
-                    tower.GetComponent<Collider>().enabled = false;
-                    crown.GetComponent<Collider>().enabled = false;
+                    // Keep the north and east road entrances open.
+                    if (i == 0 || i == 5) continue;
+                    float angle = i * 360f / segments * Mathf.Deg2Rad;
+                    Vector3 radial = new Vector3(Mathf.Sin(angle), 0, Mathf.Cos(angle));
+                    GameObject section = SpawnPackedModel("rampart_straight", worldRoot,
+                        center + radial * radius, Quaternion.LookRotation(radial, Vector3.up), new Vector3(0.9f, 1.1f, 1f));
+                    AddPackedMeshColliders(section);
                 }
-                section.GetComponent<Collider>().enabled = true;
+                CreateRampartGate(center + new Vector3(0, 0, radius), Vector3.forward, rampart, trim);
+                CreateRampartGate(center + new Vector3(radius, 0, 0), Vector3.right, rampart, trim);
             }
-            CreateRampartGate(center + new Vector3(0, 0, radius), Vector3.forward, rampart, trim);
-            CreateRampartGate(center + new Vector3(radius, 0, 0), Vector3.right, rampart, trim);
+            else
+            {
+                const int segments = 64;
+                const float radius = 23f;
+                float segmentLength = 2f * Mathf.PI * radius / segments + 0.18f;
+                for (int i = 0; i < segments; i++)
+                {
+                    if (i == 0 || i == 16) continue;
+                    float angle = i * 360f / segments * Mathf.Deg2Rad;
+                    Vector3 radial = new Vector3(Mathf.Sin(angle), 0, Mathf.Cos(angle));
+                    Vector3 tangent = new Vector3(Mathf.Cos(angle), 0, -Mathf.Sin(angle));
+                    GameObject section = MakePrimitive(PrimitiveType.Cube, "Hollowglen rampart", worldRoot,
+                        center + radial * radius + Vector3.up * 2.25f, new Vector3(0.82f, 4.5f, segmentLength), rampart);
+                    section.transform.rotation = Quaternion.LookRotation(tangent, Vector3.up);
+                    section.GetComponent<Collider>().enabled = true;
+                }
+                CreateRampartGate(center + new Vector3(0, 0, radius), Vector3.forward, rampart, trim);
+                CreateRampartGate(center + new Vector3(radius, 0, 0), Vector3.right, rampart, trim);
+            }
 
             Vector3 keep = center + new Vector3(0, 0, -13f);
-            Material stone = ColorMat(new Color(0.48f, 0.52f, 0.49f));
-            Material roof = ColorMat(new Color(0.23f, 0.31f, 0.34f));
+            Transform castleCollisionRoot = new GameObject("Castle keep collision root").transform;
+            castleCollisionRoot.SetParent(worldRoot, false);
+            castleCollisionRoot.position = keep;
+            GameObject packedCastle = SpawnPackedModel("castle_keep", castleCollisionRoot, Vector3.zero, Quaternion.Euler(0, 180f, 0), Vector3.one * 1.18f);
+            if (packedCastle != null)
+            {
+                AddHousePerimeterColliders(castleCollisionRoot, 12.8f, 10.45f, 7.7f, 3.6f, 3.25f);
+                GameObject entry = MakePrimitive(PrimitiveType.Cube, "Castle entry path", worldRoot,
+                    keep + new Vector3(0, 0.08f, 8f), new Vector3(3.2f, 0.12f, 7f), ColorMat(new Color(0.53f, 0.47f, 0.34f)));
+                entry.GetComponent<Collider>().enabled = false;
+            }
+            else
+            {
+                Material stone = ColorMat(new Color(0.48f, 0.52f, 0.49f));
+                Material roof = ColorMat(new Color(0.23f, 0.31f, 0.34f));
                 GameObject plinth = MakePrimitive(PrimitiveType.Cube, "Castle plinth", worldRoot, keep + new Vector3(0, 0.42f, 0), new Vector3(15f, 0.84f, 12f), rampart);
                 plinth.GetComponent<Collider>().enabled = false;
-            MakePrimitive(PrimitiveType.Cube, "Castle west wall", worldRoot, keep + new Vector3(-6.7f, 4f, 0), new Vector3(1.2f, 7.2f, 10.6f), stone);
-            MakePrimitive(PrimitiveType.Cube, "Castle east wall", worldRoot, keep + new Vector3(6.7f, 4f, 0), new Vector3(1.2f, 7.2f, 10.6f), stone);
-            MakePrimitive(PrimitiveType.Cube, "Castle rear wall", worldRoot, keep + new Vector3(0, 4f, -4.7f), new Vector3(14f, 7.2f, 1.2f), stone);
-            MakePrimitive(PrimitiveType.Cube, "Castle gatehouse left", worldRoot, keep + new Vector3(-4.25f, 4f, 4.7f), new Vector3(5.5f, 7.2f, 1.2f), stone);
-            MakePrimitive(PrimitiveType.Cube, "Castle gatehouse right", worldRoot, keep + new Vector3(4.25f, 4f, 4.7f), new Vector3(5.5f, 7.2f, 1.2f), stone);
-            MakePrimitive(PrimitiveType.Cube, "Castle gate arch", worldRoot, keep + new Vector3(0, 7.1f, 4.7f), new Vector3(3.1f, 1f, 1.2f), trim);
-            MakePrimitive(PrimitiveType.Cube, "Castle roof", worldRoot, keep + new Vector3(0, 8f, 0), new Vector3(14f, 0.8f, 10.5f), roof);
-            MakePrimitive(PrimitiveType.Cube, "Castle banner", worldRoot, keep + new Vector3(0, 6.3f, 5.35f), new Vector3(1.15f, 2.1f, 0.12f), ColorMat(new Color(0.53f, 0.25f, 0.2f)));
-            for (int side = -1; side <= 1; side += 2)
-                for (int front = -1; front <= 1; front += 2)
-                {
-                    Vector3 towerAt = keep + new Vector3(side * 6.8f, 0, front * 4.8f);
-                    GameObject tower = MakePrimitive(PrimitiveType.Cylinder, "Castle corner turret", worldRoot, towerAt + Vector3.up * 5f, new Vector3(2.25f, 5f, 2.25f), stone);
-                    GameObject cap = MakeCone("Turret roof", worldRoot, towerAt + Vector3.up * 8.3f, new Vector3(2.3f, 2.3f, 2.3f), roof);
-                    GameObject lantern = MakePrimitive(PrimitiveType.Sphere, "Turret lantern", worldRoot, towerAt + Vector3.up * 9.2f, Vector3.one * 0.25f, ColorMat(new Color(0.96f, 0.68f, 0.32f), true));
-                    tower.GetComponent<Collider>().enabled = false;
-                    Collider capCollider = cap.GetComponent<Collider>();
-                    if (capCollider != null) capCollider.enabled = false;
-                    lantern.GetComponent<Collider>().enabled = false;
-                }
-            MakePrimitive(PrimitiveType.Cube, "Castle entry path", worldRoot, keep + new Vector3(0, 0.08f, 8f), new Vector3(3.2f, 0.12f, 7f), ColorMat(new Color(0.53f, 0.47f, 0.34f))).GetComponent<Collider>().enabled = false;
+                MakePrimitive(PrimitiveType.Cube, "Castle west wall", worldRoot, keep + new Vector3(-6.7f, 4f, 0), new Vector3(1.2f, 7.2f, 10.6f), stone);
+                MakePrimitive(PrimitiveType.Cube, "Castle east wall", worldRoot, keep + new Vector3(6.7f, 4f, 0), new Vector3(1.2f, 7.2f, 10.6f), stone);
+                MakePrimitive(PrimitiveType.Cube, "Castle rear wall", worldRoot, keep + new Vector3(0, 4f, -4.7f), new Vector3(14f, 7.2f, 1.2f), stone);
+                MakePrimitive(PrimitiveType.Cube, "Castle gatehouse left", worldRoot, keep + new Vector3(-4.25f, 4f, 4.7f), new Vector3(5.5f, 7.2f, 1.2f), stone);
+                MakePrimitive(PrimitiveType.Cube, "Castle gatehouse right", worldRoot, keep + new Vector3(4.25f, 4f, 4.7f), new Vector3(5.5f, 7.2f, 1.2f), stone);
+                MakePrimitive(PrimitiveType.Cube, "Castle gate arch", worldRoot, keep + new Vector3(0, 7.1f, 4.7f), new Vector3(3.1f, 1f, 1.2f), trim);
+                MakePrimitive(PrimitiveType.Cube, "Castle roof", worldRoot, keep + new Vector3(0, 8f, 0), new Vector3(14f, 0.8f, 10.5f), roof);
+                MakePrimitive(PrimitiveType.Cube, "Castle banner", worldRoot, keep + new Vector3(0, 6.3f, 5.35f), new Vector3(1.15f, 2.1f, 0.12f), ColorMat(new Color(0.53f, 0.25f, 0.2f)));
+                for (int side = -1; side <= 1; side += 2)
+                    for (int front = -1; front <= 1; front += 2)
+                    {
+                        Vector3 towerAt = keep + new Vector3(side * 6.8f, 0, front * 4.8f);
+                        GameObject tower = MakePrimitive(PrimitiveType.Cylinder, "Castle corner turret", worldRoot, towerAt + Vector3.up * 5f, new Vector3(2.25f, 5f, 2.25f), stone);
+                        GameObject cap = MakeCone("Turret roof", worldRoot, towerAt + Vector3.up * 8.3f, new Vector3(2.3f, 2.3f, 2.3f), roof);
+                        GameObject lantern = MakePrimitive(PrimitiveType.Sphere, "Turret lantern", worldRoot, towerAt + Vector3.up * 9.2f, Vector3.one * 0.25f, ColorMat(new Color(0.96f, 0.68f, 0.32f), true));
+                        tower.GetComponent<Collider>().enabled = false;
+                        Collider capCollider = cap.GetComponent<Collider>();
+                        if (capCollider != null) capCollider.enabled = false;
+                        lantern.GetComponent<Collider>().enabled = false;
+                    }
+                MakePrimitive(PrimitiveType.Cube, "Castle entry path", worldRoot, keep + new Vector3(0, 0.08f, 8f), new Vector3(3.2f, 0.12f, 7f), ColorMat(new Color(0.53f, 0.47f, 0.34f))).GetComponent<Collider>().enabled = false;
+            }
         }
-
         private void CreateRampartGate(Vector3 at, Vector3 outward, Material stone, Material trim)
         {
             Vector3 right = Vector3.Cross(Vector3.up, outward).normalized;
@@ -1104,6 +1230,24 @@ namespace MosslightFrontier
             house.SetParent(worldRoot, false);
             house.position = at;
             house.rotation = Quaternion.Euler(0, yaw, 0);
+
+            string assetName = label == "Hearth house" || label == "Wayfarer lodge"
+                ? "house_large_tavern"
+                : label == "Smithy" || label.Contains("watch")
+                    ? "house_stone_cottage"
+                    : "house_timber_cottage";
+            float modelScale = assetName == "house_large_tavern" ? 0.72f : 1f;
+            GameObject packedHouse = SpawnPackedModel(assetName, house, Vector3.zero, Quaternion.identity, Vector3.one * modelScale);
+            if (packedHouse != null)
+            {
+                float width = assetName == "house_large_tavern" ? 4.464f : assetName == "house_stone_cottage" ? 4.8f : 4.4f;
+                float depth = assetName == "house_large_tavern" ? 3.571f : assetName == "house_stone_cottage" ? 3.84f : 3.52f;
+                float wallHeight = assetName == "house_large_tavern" ? 2.592f : assetName == "house_stone_cottage" ? 3.2f : 3f;
+                AddHousePerimeterColliders(house, width, depth, wallHeight, 1.3f, 2.2f, -1f);
+                CreateHouseLootChest(house, label);
+                return;
+            }
+
             Material walls = ColorMat(wall);
             Material roofMat = ColorMat(roof);
             DecorPart(PrimitiveType.Cube, "Stone foundation", house, new Vector3(0, 0.18f, 0), new Vector3(5.3f, 0.35f, 4.4f), ColorMat(new Color(0.4f, 0.43f, 0.38f)));
@@ -1133,7 +1277,6 @@ namespace MosslightFrontier
             }
             CreateHouseLootChest(house, label);
         }
-
         private void HouseWall(string label, Transform parent, Vector3 position, Vector3 size, Material material)
         {
             MakePrimitive(PrimitiveType.Cube, label, parent, position, size, material);
@@ -1170,6 +1313,16 @@ namespace MosslightFrontier
             GameObject npc = new GameObject(displayName);
             npc.transform.SetParent(worldRoot, false);
             npc.transform.position = at;
+            int palette = Mathf.Abs(Mathf.RoundToInt(at.x * 31f + at.z * 17f)) % 2;
+            string packedNpcName = palette == 0 ? "villager_blue_tunic" : "villager_red_tunic";
+            GameObject packedNpc = SpawnPackedModel(packedNpcName, npc.transform, Vector3.zero, Quaternion.identity, Vector3.one * 0.72f);
+            if (packedNpc != null)
+            {
+                NpcActor packedActor = npc.AddComponent<NpcActor>();
+                packedActor.Initialize(this, displayName, kind);
+                packedActor.SetPackedVisual(packedNpc.transform);
+                return packedActor;
+            }
             DecorPart(PrimitiveType.Capsule, "Travel coat", npc.transform, new Vector3(0, 0.85f, 0), new Vector3(0.72f, 0.72f, 0.62f), ColorMat(clothing));
             DecorPart(PrimitiveType.Sphere, "Head", npc.transform, new Vector3(0, 1.83f, 0), new Vector3(0.58f, 0.64f, 0.58f), ColorMat(new Color(0.74f, 0.57f, 0.42f)));
             DecorPart(PrimitiveType.Sphere, "Hood", npc.transform, new Vector3(0, 2.15f, -0.18f), new Vector3(0.68f, 0.4f, 0.58f), ColorMat(accent));
@@ -1337,23 +1490,31 @@ namespace MosslightFrontier
                     break;
                 case NodeKind.Boulder:
                     Material stone = ColorMat(new Color(0.49f, 0.51f, 0.45f));
-                    visual = MakePrimitive(PrimitiveType.Sphere, "Boulder", root.transform, new Vector3(0, 0.53f, 0), new Vector3(1.55f, 0.95f, 1.38f), stone);
-                    ApplyRockSilhouette(visual, Mathf.RoundToInt(record.x * 17f + record.z * 11f));
-                    visual.transform.rotation = Quaternion.Euler(4f, 29f, -3f);
-                    visual.GetComponent<Collider>().enabled = false;
-                    GameObject shoulder = MakePrimitive(PrimitiveType.Sphere, "Boulder shoulder", root.transform, new Vector3(-0.62f, 0.62f, 0.24f), new Vector3(0.84f, 0.76f, 0.78f), ColorMat(new Color(0.44f, 0.47f, 0.42f)));
-                    ApplyRockSilhouette(shoulder, 2);
-                    shoulder.transform.rotation = Quaternion.Euler(-5f, 21f, 8f);
-                    shoulder.GetComponent<Collider>().enabled = false;
-                    GameObject pebble = MakePrimitive(PrimitiveType.Sphere, "Stone fragment", root.transform, new Vector3(-0.86f, 0.31f, 0.56f), new Vector3(0.5f, 0.35f, 0.48f), ColorMat(new Color(0.56f, 0.56f, 0.49f)));
-                    ApplyRockSilhouette(pebble, 3);
-                    pebble.GetComponent<Collider>().enabled = false;
-                    GameObject moss = MakePrimitive(PrimitiveType.Sphere, "Boulder moss", root.transform, new Vector3(0.15f, 1.06f, -0.1f), new Vector3(0.66f, 0.16f, 0.5f), ColorMat(new Color(0.26f, 0.4f, 0.25f)));
-                    moss.GetComponent<Collider>().enabled = false;
+                    visual = SpawnPackedModel("rock_boulder", root.transform, new Vector3(0, 0.03f, 0), Quaternion.Euler(4f, 29f, -3f), Vector3.one * 0.85f);
+                    if (visual == null)
+                    {
+                        visual = MakePrimitive(PrimitiveType.Sphere, "Boulder", root.transform, new Vector3(0, 0.53f, 0), new Vector3(1.55f, 0.95f, 1.38f), stone);
+                        ApplyRockSilhouette(visual, Mathf.RoundToInt(record.x * 17f + record.z * 11f));
+                        visual.transform.rotation = Quaternion.Euler(4f, 29f, -3f);
+                        visual.GetComponent<Collider>().enabled = false;
+                        GameObject shoulder = MakePrimitive(PrimitiveType.Sphere, "Boulder shoulder", root.transform, new Vector3(-0.62f, 0.62f, 0.24f), new Vector3(0.84f, 0.76f, 0.78f), ColorMat(new Color(0.44f, 0.47f, 0.42f)));
+                        ApplyRockSilhouette(shoulder, 2);
+                        shoulder.transform.rotation = Quaternion.Euler(-5f, 21f, 8f);
+                        shoulder.GetComponent<Collider>().enabled = false;
+                        GameObject pebble = MakePrimitive(PrimitiveType.Sphere, "Stone fragment", root.transform, new Vector3(-0.86f, 0.31f, 0.56f), new Vector3(0.5f, 0.35f, 0.48f), ColorMat(new Color(0.56f, 0.56f, 0.49f)));
+                        ApplyRockSilhouette(pebble, 3);
+                        pebble.GetComponent<Collider>().enabled = false;
+                        GameObject moss = MakePrimitive(PrimitiveType.Sphere, "Boulder moss", root.transform, new Vector3(0.15f, 1.06f, -0.1f), new Vector3(0.66f, 0.16f, 0.5f), ColorMat(new Color(0.26f, 0.4f, 0.25f)));
+                        moss.GetComponent<Collider>().enabled = false;
+                    }
                     break;
                 case NodeKind.IronVein:
-                    visual = MakePrimitive(PrimitiveType.Sphere, "Iron seam", root.transform, new Vector3(0, 0.55f, 0), new Vector3(1.35f, 1.0f, 1.4f), ColorMat(new Color(0.41f, 0.42f, 0.43f)));
-                    ApplyRockSilhouette(visual, 1);
+                    visual = SpawnPackedModel("rock_boulder", root.transform, new Vector3(0, 0.03f, 0), Quaternion.identity, Vector3.one * 0.78f);
+                    if (visual == null)
+                    {
+                        visual = MakePrimitive(PrimitiveType.Sphere, "Iron seam", root.transform, new Vector3(0, 0.55f, 0), new Vector3(1.35f, 1.0f, 1.4f), ColorMat(new Color(0.41f, 0.42f, 0.43f)));
+                        ApplyRockSilhouette(visual, 1);
+                    }
                     GameObject glint = MakePrimitive(PrimitiveType.Cube, "Iron seam glint", root.transform, new Vector3(0.16f, 0.62f, -0.42f), new Vector3(0.5f, 0.16f, 0.18f), ColorMat(new Color(0.82f, 0.72f, 0.47f), true));
                     glint.GetComponent<Collider>().enabled = false;
                     break;
@@ -1369,8 +1530,12 @@ namespace MosslightFrontier
                     visual = MakePrimitive(PrimitiveType.Sphere, "Crystal base", root.transform, new Vector3(0, 0.22f, 0), new Vector3(1.05f, 0.34f, 0.85f), ColorMat(new Color(0.24f, 0.48f, 0.59f)));
                     break;
                 case NodeKind.CopperVein:
-                    visual = MakePrimitive(PrimitiveType.Sphere, "Copper-bearing stone", root.transform, new Vector3(0, 0.48f, 0), new Vector3(1.5f, 0.9f, 1.35f), ColorMat(new Color(0.35f, 0.39f, 0.37f)));
-                    ApplyRockSilhouette(visual, 2);
+                    visual = SpawnPackedModel("rock_boulder", root.transform, new Vector3(0, 0.03f, 0), Quaternion.identity, Vector3.one * 0.78f);
+                    if (visual == null)
+                    {
+                        visual = MakePrimitive(PrimitiveType.Sphere, "Copper-bearing stone", root.transform, new Vector3(0, 0.48f, 0), new Vector3(1.5f, 0.9f, 1.35f), ColorMat(new Color(0.35f, 0.39f, 0.37f)));
+                        ApplyRockSilhouette(visual, 2);
+                    }
                     for (int i = 0; i < 4; i++)
                     {
                         float a = i * 91f * Mathf.Deg2Rad;
@@ -1380,8 +1545,12 @@ namespace MosslightFrontier
                     }
                     break;
                 case NodeKind.CoalSeam:
-                    visual = MakePrimitive(PrimitiveType.Sphere, "Coal seam rock", root.transform, new Vector3(0, 0.46f, 0), new Vector3(1.48f, 0.86f, 1.34f), ColorMat(new Color(0.27f, 0.3f, 0.29f)));
-                    ApplyRockSilhouette(visual, 3);
+                    visual = SpawnPackedModel("rock_boulder", root.transform, new Vector3(0, 0.03f, 0), Quaternion.identity, Vector3.one * 0.78f);
+                    if (visual == null)
+                    {
+                        visual = MakePrimitive(PrimitiveType.Sphere, "Coal seam rock", root.transform, new Vector3(0, 0.46f, 0), new Vector3(1.48f, 0.86f, 1.34f), ColorMat(new Color(0.27f, 0.3f, 0.29f)));
+                        ApplyRockSilhouette(visual, 3);
+                    }
                     for (int i = 0; i < 5; i++)
                     {
                         GameObject coal = MakePrimitive(PrimitiveType.Sphere, "Coal shard", root.transform, new Vector3(Mathf.Sin(i * 2.1f) * 0.48f, 0.46f + (i % 3) * 0.14f, Mathf.Cos(i * 2.1f) * 0.42f), new Vector3(0.3f, 0.23f, 0.34f), ColorMat(new Color(0.09f, 0.12f, 0.12f)));
@@ -1415,13 +1584,66 @@ namespace MosslightFrontier
                     break;
             }
             SphereCollider collider = visual.AddComponent<SphereCollider>();
-            collider.radius = 0.7f;
-            collider.center = Vector3.zero;
+            collider.radius = record.kind == NodeKind.Boulder || record.kind == NodeKind.IronVein || record.kind == NodeKind.CopperVein || record.kind == NodeKind.CoalSeam ? 0.82f : 0.7f;
+            collider.center = record.kind == NodeKind.Boulder || record.kind == NodeKind.IronVein || record.kind == NodeKind.CopperVein || record.kind == NodeKind.CoalSeam
+                ? new Vector3(0, 0.65f, 0)
+                : Vector3.zero;
             ResourceNode node = root.AddComponent<ResourceNode>();
             node.Initialize(this, record);
         }
 
         private string NodeLabel(NodeKind kind) => ResourceNode.KindName(kind);
+
+        private GameObject SpawnPackedModel(string assetName, Transform parent, Vector3 localPosition, Quaternion localRotation, Vector3 localScale)
+        {
+            GameObject prefab = Resources.Load<GameObject>("MedievalVillagePack/OBJ/" + assetName);
+            if (prefab == null) return null;
+            GameObject model = Instantiate(prefab, parent, false);
+            model.name = assetName;
+            model.transform.localPosition = localPosition;
+            model.transform.localRotation = localRotation;
+            model.transform.localScale = localScale;
+            return model;
+        }
+
+        private void AddPackedMeshColliders(GameObject root)
+        {
+            if (root == null) return;
+            MeshFilter[] filters = root.GetComponentsInChildren<MeshFilter>(true);
+            for (int i = 0; i < filters.Length; i++)
+            {
+                MeshFilter filter = filters[i];
+                if (filter.sharedMesh == null || filter.GetComponent<Collider>() != null) continue;
+                MeshCollider collider = filter.gameObject.AddComponent<MeshCollider>();
+                collider.sharedMesh = filter.sharedMesh;
+            }
+        }
+
+        private void AddHousePerimeterColliders(Transform house, float width, float depth, float wallHeight, float doorwayWidth, float doorwayHeight, float frontZSign = 1f)
+        {
+            float thickness = 0.2f;
+            float halfWidth = width * 0.5f;
+            float halfDepth = depth * 0.5f;
+            float wallCenter = wallHeight * 0.5f;
+            float frontZ = frontZSign * (halfDepth - thickness * 0.5f);
+            float backZ = -frontZ;
+            AddHouseWallCollider(house, "House west wall collision", new Vector3(-halfWidth + thickness * 0.5f, wallCenter, 0), new Vector3(thickness, wallHeight, depth));
+            AddHouseWallCollider(house, "House east wall collision", new Vector3(halfWidth - thickness * 0.5f, wallCenter, 0), new Vector3(thickness, wallHeight, depth));
+            AddHouseWallCollider(house, "House rear wall collision", new Vector3(0, wallCenter, backZ), new Vector3(width, wallHeight, thickness));
+            float sideWidth = Mathf.Max(0.1f, (width - doorwayWidth) * 0.5f);
+            AddHouseWallCollider(house, "House front left collision", new Vector3(-(doorwayWidth + sideWidth) * 0.5f, wallCenter, frontZ), new Vector3(sideWidth, wallHeight, thickness));
+            AddHouseWallCollider(house, "House front right collision", new Vector3((doorwayWidth + sideWidth) * 0.5f, wallCenter, frontZ), new Vector3(sideWidth, wallHeight, thickness));
+            if (wallHeight > doorwayHeight)
+                AddHouseWallCollider(house, "House doorway lintel collision", new Vector3(0, doorwayHeight + (wallHeight - doorwayHeight) * 0.5f, frontZ), new Vector3(doorwayWidth, wallHeight - doorwayHeight, thickness));
+        }
+
+        private void AddHouseWallCollider(Transform parent, string label, Vector3 center, Vector3 size)
+        {
+            BoxCollider collider = new GameObject(label).AddComponent<BoxCollider>();
+            collider.transform.SetParent(parent, false);
+            collider.center = center;
+            collider.size = size;
+        }
 
         public static GameObject MakePrimitive(PrimitiveType type, string name, Transform parent, Vector3 localPosition, Vector3 localScale, Material material)
         {
@@ -1452,9 +1674,9 @@ namespace MosslightFrontier
                     float angle = i * Mathf.PI * 2f / sides;
                     vertices[i + 1] = new Vector3(Mathf.Cos(angle) * 0.5f, -0.5f, Mathf.Sin(angle) * 0.5f);
                     int side = i * 3;
-                    triangles[side] = 0;
-                triangles[side + 1] = i + 1;
-                triangles[side + 2] = (i + 1) % sides + 1;
+                        triangles[side] = 0;
+                    triangles[side + 1] = (i + 1) % sides + 1;
+                    triangles[side + 2] = i + 1;
                     int baseIndex = sides * 3 + i * 3;
                     triangles[baseIndex] = sides + 1;
                     triangles[baseIndex + 1] = i + 1;
@@ -1611,7 +1833,7 @@ namespace MosslightFrontier
             if (Player == null) return;
             ResourceNode[] nodes = resourceRoot.GetComponentsInChildren<ResourceNode>();
             ResourceNode nearest = null;
-            float best = 4.4f;
+            float best = 3.2f;
             foreach (ResourceNode node in nodes)
             {
                 float distance = Vector3.Distance(Player.transform.position, node.transform.position);
@@ -1642,8 +1864,20 @@ namespace MosslightFrontier
             if (Vector3.Distance(Player.transform.position, portalPosition) <= 5.5f)
                 return CurrentBoss != null ? "A BOSS ALREADY GUARDS THE GATE" : "E   AWAKEN " + BossActor.BossNameForTier(World.bossesDefeated + 1).ToUpperInvariant();
             ResourceNode[] nodes = resourceRoot != null ? resourceRoot.GetComponentsInChildren<ResourceNode>() : new ResourceNode[0];
+            ResourceNode nearestNode = null;
+            float nearestNodeDistance = 3.2f;
             for (int i = 0; i < nodes.Length; i++)
-                if (Vector3.Distance(Player.transform.position, nodes[i].transform.position) < 3.2f) return "F   GATHER NEARBY RESOURCES";
+            {
+                if (nodes[i] == null || nodes[i].record == null) continue;
+                float distance = Vector3.Distance(Player.transform.position, nodes[i].transform.position);
+                if (distance < nearestNodeDistance) { nearestNodeDistance = distance; nearestNode = nodes[i]; }
+            }
+           if (nearestNode != null)
+            {
+                string materialName = NodeLabel(nearestNode.record.kind).ToUpperInvariant();
+                int hitsLeft = Mathf.Max(1, nearestNode.record.hitsLeft);
+                return "F   MINE " + materialName + " · " + hitsLeft + (hitsLeft == 1 ? " STRIKE LEFT" : " STRIKES LEFT");
+            }
             return string.Empty;
         }
 
@@ -1777,7 +2011,6 @@ namespace MosslightFrontier
                 float speed = Character.gunTier == 0 ? 36f : Character.gunTier == 1 ? 40f : 44f;
                 Color shotColor = Character.gunTier == 0 ? new Color(1f, 0.79f, 0.41f) : Character.gunTier == 1 ? new Color(0.48f, 0.82f, 0.9f) : new Color(0.97f, 0.53f, 0.23f);
                 CreateBolt(origin, direction.normalized, speed, DamagePerShot, false, shotColor, Character.gunTier == 2 ? 0.23f : 0.17f);
-                ShowNotice(WeaponLabel(weapon, Character.gunTier) + " · " + DamagePerShot + " damage");
                 return;
             }
             if (weapon == "hunter_bow")
@@ -1785,7 +2018,6 @@ namespace MosslightFrontier
                 fireTimer = Mathf.Max(0.3f, 0.82f - Character.gunSpeed * 0.045f);
                 int damage = 18 + Character.gunPower * 4;
                 CreateBolt(origin, direction.normalized, 32f, damage, false, new Color(0.83f, 0.65f, 0.35f), 0.13f, true);
-                ShowNotice("Hunter bow · " + damage + " damage");
                 return;
             }
 
@@ -1846,7 +2078,7 @@ namespace MosslightFrontier
                 return;
             }
             if (spellTimer > 0) return;
-            spellTimer = CurrentSpell == "Aegis" ? 8f : CurrentSpell == "Froststep" ? 7f : 3.3f;
+            spellTimer = CurrentSpell == "Aegis" ? 8f : CurrentSpell == "Froststep" ? 7f : CurrentSpell == "VerdantSnare" ? 6f : CurrentSpell == "Cometfall" ? 8f : CurrentSpell == "EchoingArcs" ? 4.2f : 3.3f;
             switch (CurrentSpell)
             {
                 case "Emberbolt":
@@ -1869,10 +2101,118 @@ namespace MosslightFrontier
                     froststepTimer = 5f;
                     ShowNotice("Froststep · swift for five seconds");
                     break;
+                case "VerdantSnare":
+                    CreateVerdantSnare(target);
+                    break;
+                case "EchoingArcs":
+                    StartCoroutine(EchoingArcsSequence(target));
+                    ShowNotice("Echoing Arcs · runes gather around you");
+                    break;
+                case "Cometfall":
+                    CreateCometfall(target);
+                    break;
             }
             SaveData.Save();
         }
 
+        private LineRenderer CreateSpellRing(Transform parent, string label, float radius, float y, int segments, float width, Color color)
+        {
+            GameObject ringObject = new GameObject(label);
+            if (parent != null) ringObject.transform.SetParent(parent, false);
+            LineRenderer line = ringObject.AddComponent<LineRenderer>();
+            line.useWorldSpace = false;
+            line.positionCount = segments + 1;
+            line.widthMultiplier = width;
+            line.numCapVertices = 3;
+            line.numCornerVertices = 2;
+            line.alignment = LineAlignment.View;
+            line.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            line.receiveShadows = false;
+            line.material = SpellTrailMaterial();
+            line.startColor = color;
+            line.endColor = new Color(color.r, color.g, color.b, color.a * 0.58f);
+            SetSpellRingRadius(line, radius, y);
+            return line;
+        }
+
+        private void SetSpellRingRadius(LineRenderer ring, float radius, float y)
+        {
+            if (ring == null) return;
+            int count = ring.positionCount;
+            for (int i = 0; i < count; i++)
+            {
+                float angle = i / (float)(count - 1) * Mathf.PI * 2f;
+                ring.SetPosition(i, new Vector3(Mathf.Cos(angle) * radius, y, Mathf.Sin(angle) * radius));
+            }
+        }
+
+        private LineRenderer CreateSpellLine(Transform parent, string label, Vector3[] points, float width, Color color, bool worldSpace)
+        {
+            GameObject lineObject = new GameObject(label);
+            if (parent != null) lineObject.transform.SetParent(parent, false);
+            LineRenderer line = lineObject.AddComponent<LineRenderer>();
+            line.useWorldSpace = worldSpace;
+            line.positionCount = points.Length;
+            line.widthMultiplier = width;
+            line.widthCurve = AnimationCurve.EaseInOut(0f, 0.2f, 1f, 0.02f);
+            line.numCapVertices = 4;
+            line.numCornerVertices = 3;
+            line.alignment = LineAlignment.View;
+            line.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            line.receiveShadows = false;
+            line.material = SpellTrailMaterial();
+            line.startColor = color;
+            line.endColor = new Color(color.r, color.g, color.b, 0.18f);
+            for (int i = 0; i < points.Length; i++) line.SetPosition(i, points[i]);
+            return line;
+        }
+
+        private IEnumerator FadeSpellLine(LineRenderer line, float duration)
+        {
+            float elapsed = 0f;
+            float originalWidth = line != null ? line.widthMultiplier : 0f;
+            Color start = line != null ? line.startColor : Color.white;
+            Color end = line != null ? line.endColor : Color.white;
+            while (elapsed < duration && line != null)
+            {
+                elapsed += Time.deltaTime;
+                float t = Mathf.Clamp01(elapsed / duration);
+                line.widthMultiplier = originalWidth * (1f - t);
+                start.a = 1f - t;
+                end.a = 0.18f * (1f - t);
+                line.startColor = start;
+                line.endColor = end;
+                yield return null;
+            }
+            if (line != null) Destroy(line.gameObject);
+        }
+
+        private void CreateEchoingArc(Vector3 origin, Vector3 target, int branch)
+        {
+            Vector3 direction = target - origin;
+            if (direction.sqrMagnitude < 0.01f) return;
+            direction.Normalize();
+            Vector3 side = Vector3.Cross(direction, Vector3.up);
+            if (side.sqrMagnitude < 0.01f) side = Vector3.right;
+            else side.Normalize();
+            Vector3 up = Vector3.Cross(side, direction).normalized;
+            Vector3[] points = new Vector3[13];
+            for (int i = 0; i < points.Length; i++)
+            {
+                float t = i / (float)(points.Length - 1);
+                Vector3 bend = Vector3.zero;
+                if (i > 0 && i < points.Length - 1)
+                {
+                    float envelope = Mathf.Sin(t * Mathf.PI);
+                    bend = side * UnityEngine.Random.Range(-0.48f, 0.48f) * envelope +
+                           up * UnityEngine.Random.Range(-0.34f, 0.34f) * envelope;
+                }
+                points[i] = Vector3.Lerp(origin, target, t) + bend;
+            }
+            Color arcColor = branch == 1 ? new Color(0.92f, 0.98f, 1f) : new Color(0.36f, 0.82f, 1f);
+            LineRenderer arc = CreateSpellLine(projectileRoot, "Echoing arc ribbon", points, branch == 1 ? 0.16f : 0.11f, arcColor, true);
+            StartCoroutine(FadeSpellLine(arc, 0.24f));
+        }
         private void CreateStormMarker(Vector3 at)
         {
             at.y = 0;
@@ -2001,6 +2341,315 @@ namespace MosslightFrontier
             Destroy(bolt, 0.42f);
         }
 
+        private void CreateVerdantSnare(Vector3 at)
+        {
+            at.y = 0;
+            Transform effect = new GameObject("Verdant Snare · living rune field").transform;
+            effect.SetParent(projectileRoot, false);
+            effect.position = at;
+            Color leafGlow = new Color(0.48f, 1f, 0.52f, 1f);
+            Color rootGlow = new Color(0.23f, 0.74f, 0.39f, 1f);
+            Color deepRoot = new Color(0.15f, 0.36f, 0.22f, 1f);
+            CreateSpellRing(effect, "Verdant outer rune ring", 2.85f, 0.035f, 64, 0.085f, leafGlow);
+            CreateSpellRing(effect, "Verdant inner rune ring", 1.72f, 0.045f, 48, 0.045f, rootGlow);
+            CreateSpellRing(effect, "Verdant seed circle", 0.68f, 0.055f, 36, 0.035f, new Color(0.75f, 1f, 0.57f, 0.9f));
+
+            GameObject heart = MakePrimitive(PrimitiveType.Sphere, "Verdant heartstone", effect, new Vector3(0, 0.23f, 0), Vector3.one * 0.38f, ColorMat(new Color(0.38f, 0.88f, 0.36f), true));
+            heart.GetComponent<Collider>().enabled = false;
+            GameObject sprout = MakeCone("Verdant seedling", effect, new Vector3(0, 0.48f, 0), new Vector3(0.26f, 0.7f, 0.26f), ColorMat(new Color(0.48f, 0.86f, 0.38f), true));
+
+            GameObject[] thorns = new GameObject[8];
+            Vector3[] sizes = new Vector3[thorns.Length];
+            for (int i = 0; i < thorns.Length; i++)
+            {
+                float angle = i * Mathf.PI * 2f / thorns.Length;
+                Vector3 radial = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle));
+                Vector3 position = radial * 2.45f + Vector3.up * 0.66f;
+                Vector3 vinePoints0 = Vector3.up * 0.08f;
+                Vector3 vinePointsEnd = radial * 2.42f + Vector3.up * 0.12f;
+                Vector3[] vinePoints = new Vector3[7];
+                for (int point = 0; point < vinePoints.Length; point++)
+                {
+                    float t = point / (float)(vinePoints.Length - 1);
+                    float curl = Mathf.Sin(t * Mathf.PI * 2f + angle) * 0.12f;
+                    vinePoints[point] = Vector3.Lerp(vinePoints0, vinePointsEnd, t) + new Vector3(-radial.z, 0, radial.x) * curl;
+                }
+                CreateSpellLine(effect, "Living root filament", vinePoints, 0.055f, i % 2 == 0 ? rootGlow : deepRoot, false);
+
+                thorns[i] = MakeCone("Verdant thornspire", effect, position, new Vector3(0.42f, 1.48f, 0.42f), i % 2 == 0 ? ColorMat(leafGlow, true) : ColorMat(deepRoot));
+                thorns[i].transform.localRotation = Quaternion.Euler(Mathf.Sin(angle) * 12f, -angle * Mathf.Rad2Deg, Mathf.Cos(angle) * -11f);
+                sizes[i] = thorns[i].transform.localScale;
+                thorns[i].transform.localScale = Vector3.one * 0.015f;
+
+                GameObject rune = MakePrimitive(PrimitiveType.Cube, "Verdant rune leaf", effect, radial * 2.9f + Vector3.up * 0.075f, new Vector3(0.2f, 0.035f, 0.46f), ColorMat(leafGlow, true));
+                rune.transform.localRotation = Quaternion.Euler(0, -angle * Mathf.Rad2Deg, 0);
+                rune.GetComponent<Collider>().enabled = false;
+                GameObject mote = MakePrimitive(PrimitiveType.Sphere, "Verdant drifting mote", effect,
+                    radial * 1.25f + Vector3.up * (0.25f + (i % 3) * 0.12f), Vector3.one * 0.09f,
+                    ColorMat(new Color(0.75f, 1f, 0.6f, 1f), true));
+                mote.GetComponent<Collider>().enabled = false;
+            }
+            StartCoroutine(VerdantSnareSequence(effect, thorns, sizes, at));
+        }
+
+        private IEnumerator VerdantSnareSequence(Transform effect, GameObject[] thorns, Vector3[] sizes, Vector3 center)
+        {
+            float elapsed = 0f;
+            while (elapsed < 0.46f && effect != null)
+            {
+                elapsed += Time.deltaTime;
+                effect.Rotate(0f, 38f * Time.deltaTime, 0f, Space.Self);
+                for (int i = 0; i < thorns.Length; i++)
+                {
+                    if (thorns[i] == null) continue;
+                    float grow = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((elapsed - i * 0.025f) / 0.39f));
+                    thorns[i].transform.localScale = Vector3.Lerp(Vector3.one * 0.015f, sizes[i], grow);
+                }
+                yield return null;
+            }
+            int struck = DamageInRadius(center, 4.4f, 52 + Character.gunPower * 2);
+            ShowNotice(struck > 0 ? "Verdant Snare · roots caught " + struck + " target(s)" : "Verdant Snare · roots surge through the ground");
+            yield return new WaitForSeconds(0.72f);
+            float fade = 0f;
+            while (fade < 0.34f && effect != null)
+            {
+                fade += Time.deltaTime;
+                float shrink = 1f - Mathf.Clamp01(fade / 0.34f);
+                effect.Rotate(0f, 110f * Time.deltaTime, 0f, Space.Self);
+                for (int i = 0; i < thorns.Length; i++)
+                    if (thorns[i] != null) thorns[i].transform.localScale = sizes[i] * shrink;
+                yield return null;
+            }
+            if (effect != null) Destroy(effect.gameObject);
+        }
+        private void CreateCometfall(Vector3 at)
+        {
+            at.y = 0;
+            GameObject comet = MakePrimitive(PrimitiveType.Sphere, "Cometfall · starheart", projectileRoot,
+                at + Vector3.up * 14f, Vector3.one * 1.12f, ColorMat(new Color(1f, 0.4f, 0.1f), true));
+            Collider cometCollider = comet.GetComponent<Collider>();
+            if (cometCollider != null) cometCollider.enabled = false;
+            Light coreLight = comet.AddComponent<Light>();
+            coreLight.type = LightType.Point;
+            coreLight.color = new Color(1f, 0.34f, 0.1f);
+            coreLight.intensity = 2.4f;
+            coreLight.range = 8f;
+
+            LineRenderer halo = CreateSpellRing(comet.transform, "Cometfall orbit · equator", 0.94f, 0f, 48, 0.075f, new Color(1f, 0.82f, 0.36f));
+            halo.transform.localRotation = Quaternion.Euler(0f, 0f, 0f);
+            LineRenderer polarHalo = CreateSpellRing(comet.transform, "Cometfall orbit · polar", 0.78f, 0f, 48, 0.05f, new Color(1f, 0.38f, 0.11f));
+            polarHalo.transform.localRotation = Quaternion.Euler(66f, 0f, 28f);
+
+            Transform crystals = new GameObject("Cometfall · star crystal crown").transform;
+            crystals.SetParent(comet.transform, false);
+            for (int i = 0; i < 5; i++)
+            {
+                float angle = i * Mathf.PI * 2f / 5f;
+                Vector3 radial = new Vector3(Mathf.Cos(angle), 0.2f + (i % 2) * 0.12f, Mathf.Sin(angle));
+                GameObject shard = MakeCone("Comet crystal splinter", crystals, radial * 0.52f,
+                    new Vector3(0.2f, 0.72f + (i % 2) * 0.12f, 0.2f),
+                    ColorMat(i % 2 == 0 ? new Color(1f, 0.8f, 0.3f) : new Color(1f, 0.26f, 0.08f), true));
+                shard.transform.localRotation = Quaternion.LookRotation(radial, Vector3.up) * Quaternion.Euler(90f, 0f, i * 31f);
+                Collider shardCollider = shard.GetComponent<Collider>();
+                if (shardCollider != null) shardCollider.enabled = false;
+            }
+
+            LineRenderer[] trails = new LineRenderer[3];
+            Color[] trailColors =
+            {
+                new Color(1f, 0.78f, 0.32f),
+                new Color(1f, 0.35f, 0.12f),
+                new Color(0.88f, 0.95f, 1f)
+            };
+            for (int i = 0; i < trails.Length; i++)
+            {
+                Vector3[] initial = new Vector3[9];
+                for (int p = 0; p < initial.Length; p++) initial[p] = comet.transform.position + Vector3.up * (p * 0.12f);
+                trails[i] = CreateSpellLine(projectileRoot, "Cometfall · meteor tail", initial, i == 0 ? 0.68f : 0.3f, trailColors[i], true);
+            }
+            StartCoroutine(CometfallSequence(comet.transform, trails, at));
+        }
+
+        private IEnumerator CometfallSequence(Transform comet, LineRenderer[] trails, Vector3 impact)
+        {
+            Vector3 start = impact + Vector3.up * 14f;
+            Vector3 finish = impact + Vector3.up * 0.72f;
+            float elapsed = 0f;
+            const float flightTime = 0.82f;
+            while (elapsed < flightTime && comet != null)
+            {
+                elapsed += Time.deltaTime;
+                float t = Mathf.Clamp01(elapsed / flightTime);
+                comet.position = Vector3.Lerp(start, finish, t * t);
+                comet.Rotate(new Vector3(240f, 340f, 205f) * Time.deltaTime, Space.Self);
+                for (int trailIndex = 0; trailIndex < trails.Length; trailIndex++)
+                {
+                    LineRenderer trail = trails[trailIndex];
+                    if (trail == null) continue;
+                    Vector3[] points = new Vector3[trail.positionCount];
+                    for (int p = 0; p < points.Length; p++)
+                    {
+                        float tailT = p / (float)(points.Length - 1);
+                        float behind = tailT * (5f + trailIndex * 0.8f);
+                        float sway = Mathf.Sin(Time.time * 17f + tailT * 9f + trailIndex * 2.4f) * 0.12f * tailT;
+                        points[p] = comet.position + Vector3.up * behind + Vector3.right * (sway + (trailIndex - 1) * tailT * 0.18f);
+                        trail.SetPosition(p, points[p]);
+                    }
+                }
+                yield return null;
+            }
+            if (comet != null) Destroy(comet.gameObject);
+            for (int i = 0; i < trails.Length; i++)
+                if (trails[i] != null) StartCoroutine(FadeSpellLine(trails[i], 0.3f));
+            CreateCometImpact(impact);
+            int struck = DamageInRadius(impact, 5.5f, 78 + Character.gunPower * 3);
+            ShowNotice(struck > 0 ? "Cometfall · starfire struck " + struck + " target(s)" : "Cometfall · starfire erupts across the ground");
+        }
+
+        private void CreateCometImpact(Vector3 impact)
+        {
+            Transform burst = new GameObject("Cometfall impact bloom").transform;
+            if (projectileRoot != null) burst.SetParent(projectileRoot, false);
+            burst.position = impact + Vector3.up * 0.12f;
+            Light light = burst.gameObject.AddComponent<Light>();
+            light.type = LightType.Point;
+            light.color = new Color(1f, 0.4f, 0.12f);
+            light.intensity = 11f;
+            light.range = 17f;
+
+            LineRenderer[] rings = new LineRenderer[3];
+            Color[] ringColors = { new Color(1f, 0.76f, 0.28f), new Color(1f, 0.35f, 0.11f), new Color(0.6f, 0.9f, 1f) };
+            for (int i = 0; i < rings.Length; i++)
+                rings[i] = CreateSpellRing(burst, "Cometfall · expanding impact rune", 0.25f + i * 0.18f, 0.04f + i * 0.035f, 56, 0.14f - i * 0.025f, ringColors[i]);
+
+            Transform[] embers = new Transform[10];
+            Vector3[] directions = new Vector3[embers.Length];
+            for (int i = 0; i < embers.Length; i++)
+            {
+                float angle = i * Mathf.PI * 2f / embers.Length;
+                directions[i] = new Vector3(Mathf.Cos(angle), 0, Mathf.Sin(angle));
+                GameObject ember = MakeCone("Cometfall · impact ember", burst,
+                    directions[i] * 0.42f + Vector3.up * 0.16f, new Vector3(0.14f, 0.52f, 0.14f),
+                    ColorMat(i % 3 == 0 ? new Color(1f, 0.85f, 0.38f) : new Color(1f, 0.3f, 0.1f), true));
+                ember.transform.localRotation = Quaternion.LookRotation(directions[i] + Vector3.up * 0.45f, Vector3.up);
+                Collider collider = ember.GetComponent<Collider>();
+                if (collider != null) collider.enabled = false;
+                embers[i] = ember.transform;
+            }
+            StartCoroutine(CometImpactSequence(burst, rings, embers, directions, light));
+        }
+
+        private IEnumerator CometImpactSequence(Transform burst, LineRenderer[] rings, Transform[] embers, Vector3[] directions, Light light)
+        {
+            float elapsed = 0f;
+            const float duration = 0.62f;
+            while (elapsed < duration && burst != null)
+            {
+                elapsed += Time.deltaTime;
+                float t = Mathf.Clamp01(elapsed / duration);
+                for (int i = 0; i < rings.Length; i++)
+                {
+                    if (rings[i] == null) continue;
+                    SetSpellRingRadius(rings[i], 0.35f + t * (5.8f - i * 0.8f), 0.04f + i * 0.035f);
+                    rings[i].widthMultiplier = Mathf.Lerp(0.14f - i * 0.025f, 0.012f, t);
+                }
+                for (int i = 0; i < embers.Length; i++)
+                {
+                    if (embers[i] == null) continue;
+                    float rise = 0.25f + t * (1.1f + (i % 4) * 0.22f);
+                    embers[i].localPosition = directions[i] * (0.4f + t * (2.1f + (i % 3) * 0.28f)) + Vector3.up * rise;
+                    embers[i].localScale = Vector3.one * Mathf.Lerp(1f, 0.16f, t);
+                }
+                if (light != null) light.intensity = 11f * (1f - t);
+                yield return null;
+            }
+            if (burst != null) Destroy(burst.gameObject);
+        }
+
+        private IEnumerator EchoingArcsSequence(Vector3 target)
+        {
+            Transform charge = new GameObject("Echoing Arcs · orbiting runes").transform;
+            charge.SetParent(MainCamera.transform, false);
+            charge.localPosition = new Vector3(0.08f, -0.08f, 0.65f);
+            LineRenderer halo = CreateSpellRing(charge, "Echoing Arcs · gathering circle", 0.43f, 0f, 40, 0.045f, new Color(0.44f, 0.9f, 1f));
+            halo.transform.localRotation = Quaternion.Euler(18f, 0f, 0f);
+            LineRenderer polarHalo = CreateSpellRing(charge, "Echoing Arcs · glyph orbit", 0.34f, 0f, 36, 0.035f, new Color(0.9f, 0.98f, 1f));
+            polarHalo.transform.localRotation = Quaternion.Euler(75f, 0f, 28f);
+
+            Transform[] shards = new Transform[3];
+            for (int i = 0; i < shards.Length; i++)
+            {
+                float angle = i * Mathf.PI * 2f / shards.Length;
+                GameObject shard = MakeCone("Echoing rune shard", charge, new Vector3(Mathf.Cos(angle) * 0.34f, Mathf.Sin(angle) * 0.28f, 0),
+                    new Vector3(0.17f, 0.52f, 0.17f), ColorMat(i == 1 ? new Color(0.9f, 0.98f, 1f) : new Color(0.38f, 0.84f, 1f), true));
+                shard.transform.localRotation = Quaternion.Euler(0, 0, 90f + angle * Mathf.Rad2Deg);
+                shards[i] = shard.transform;
+            }
+            Light chargeLight = charge.gameObject.AddComponent<Light>();
+            chargeLight.type = LightType.Point;
+            chargeLight.color = new Color(0.28f, 0.78f, 1f);
+            chargeLight.intensity = 1.4f;
+            chargeLight.range = 4.5f;
+
+            float elapsed = 0f;
+            while (elapsed < 0.4f && charge != null)
+            {
+                elapsed += Time.deltaTime;
+                charge.localRotation = Quaternion.Euler(0, elapsed * 620f, elapsed * 88f);
+                yield return null;
+            }
+            Vector3 forward = target - MainCamera.transform.position;
+            if (forward.sqrMagnitude < 2.25f) forward = MainCamera.transform.forward * 12f;
+            forward.Normalize();
+            for (int i = 0; i < shards.Length; i++)
+            {
+                Vector3 origin = shards[i] != null ? shards[i].position : MainCamera.transform.position + MainCamera.transform.forward * 0.5f;
+                CreateBolt(origin, forward, 29f, 27 + Character.gunPower * 2, false, new Color(0.4f, 0.87f, 1f), 0.27f);
+                CreateEchoingArc(origin, target, i);
+            }
+            if (charge != null) Destroy(charge.gameObject);
+            CreateEchoImpact(target);
+        }
+
+        private void CreateEchoImpact(Vector3 target)
+        {
+            Transform impact = new GameObject("Echoing Arcs · arrival sigil").transform;
+            if (projectileRoot != null) impact.SetParent(projectileRoot, false);
+            impact.position = target;
+            LineRenderer ring = CreateSpellRing(impact, "Echoing Arcs · ripple", 0.22f, 0f, 40, 0.12f, new Color(0.53f, 0.92f, 1f));
+            StartCoroutine(EchoImpactSequence(impact, ring));
+        }
+
+        private IEnumerator EchoImpactSequence(Transform impact, LineRenderer ring)
+        {
+            float elapsed = 0f;
+            const float duration = 0.28f;
+            while (elapsed < duration && impact != null)
+            {
+                elapsed += Time.deltaTime;
+                float t = Mathf.Clamp01(elapsed / duration);
+                SetSpellRingRadius(ring, Mathf.Lerp(0.22f, 1.9f, t), 0f);
+                if (ring != null) ring.widthMultiplier = Mathf.Lerp(0.12f, 0.015f, t);
+                yield return null;
+            }
+            if (impact != null) Destroy(impact.gameObject);
+        }
+        private int DamageInRadius(Vector3 center, float radius, int damage)
+        {
+            int struck = 0;
+            HashSet<EnemyActor> enemies = new HashSet<EnemyActor>();
+            HashSet<BossActor> bosses = new HashSet<BossActor>();
+            Collider[] hits = Physics.OverlapSphere(center + Vector3.up * 1.6f, radius, ~0, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < hits.Length; i++)
+            {
+                EnemyActor enemy = hits[i].GetComponentInParent<EnemyActor>();
+                if (enemy != null && enemies.Add(enemy)) { enemy.TakeDamage(damage); struck++; }
+                BossActor boss = hits[i].GetComponentInParent<BossActor>();
+                if (boss != null && boss.health > 0 && bosses.Add(boss) && Vector3.Distance(boss.transform.position, center) <= radius)
+                { boss.TakeDamage(damage); struck++; }
+            }
+            return struck;
+        }
         public static string SpellLabel(string id)
         {
             switch (id)
@@ -2009,6 +2658,9 @@ namespace MosslightFrontier
                 case "Aegis": return "Aegis";
                 case "Stormcall": return "Stormcall";
                 case "Froststep": return "Froststep";
+                case "VerdantSnare": return "Verdant Snare";
+                case "EchoingArcs": return "Echoing Arcs";
+                case "Cometfall": return "Cometfall";
                 default: return id;
             }
         }
@@ -2026,13 +2678,27 @@ namespace MosslightFrontier
 
         private float MaxHealth => 100f + (Character != null ? Character.maxHealthBonus * 15f : 0f);
 
-        public void HurtPlayer(float amount)
+        public void HurtPlayer(float amount, Vector3 attackerPosition)
         {
-            if (PlayerHealth <= 0) return;
+            if (PlayerHealth <= 0 || (Player != null && Player.IsInvulnerable)) return;
             PlayerHealth = Mathf.Max(0, PlayerHealth - amount * (1f - ArmorDamageReduction));
             hurtFlash = 0.18f;
+            if (Player != null)
+            {
+                Vector3 incoming = attackerPosition - Player.transform.position;
+                incoming.y = 0;
+                if (incoming.sqrMagnitude > 0.001f)
+                {
+                    incoming.Normalize();
+                    damageDirectionAngle = Mathf.Atan2(Vector3.Dot(incoming, Player.transform.right), Vector3.Dot(incoming, Player.transform.forward)) * Mathf.Rad2Deg;
+                    damageDirectionTimer = 0.42f;
+                }
+            }
             if (PlayerHealth <= 0)
             {
+                damageDirectionTimer = 0;
+                huntStreak = 0;
+                huntStreakTimer = 0f;
                 PlayerHealth = MaxHealth;
                 Character.health = Mathf.CeilToInt(PlayerHealth);
                 Player.Teleport(altarRespawnPoint);
@@ -2047,12 +2713,17 @@ namespace MosslightFrontier
             if (CurrentBoss == boss) CurrentBoss = null;
             UI.SetBoss(null);
             World.bossesDefeated++;
-            Character.skillPoints += 2 + (World.bossesDefeated % 3 == 0 ? 1 : 0);
-            Character.experience += 120 * boss.tier;
-            Character.level = Mathf.Max(Character.level, 1 + World.bossesDefeated);
-            Collect(ResourceKind.Crystal, 3 + boss.tier);
-            Collect(ResourceKind.Iron, 4 + boss.tier);
-            string[] spellOrder = { "Emberbolt", "Aegis", "Stormcall", "Froststep" };
+            int bossExperience = 120 * boss.tier;
+            int skillPointsBefore = Character.skillPoints;
+            AwardExperience(bossExperience);
+            int bossSkillPoints = 2 + (World.bossesDefeated % 3 == 0 ? 1 : 0);
+            Character.skillPoints += bossSkillPoints;
+            int crystalReward = 3 + boss.tier;
+            int ironReward = 4 + boss.tier;
+            Collect(ResourceKind.Crystal, crystalReward, ResourceKind.Iron, ironReward);
+            int totalBossExperience = bossExperience + (4 + crystalReward * 2) + (4 + ironReward * 2);
+            string rewardSummary = "+" + totalBossExperience + " XP · +" + (Character.skillPoints - skillPointsBefore) + " skill point(s) · +" + crystalReward + " crystal · +" + ironReward + " iron";
+            string[] spellOrder = { "Emberbolt", "Aegis", "Stormcall", "Froststep", "VerdantSnare", "EchoingArcs", "Cometfall" };
             if (World.bossesDefeated <= spellOrder.Length)
             {
                 string spell = spellOrder[World.bossesDefeated - 1];
@@ -2060,17 +2731,59 @@ namespace MosslightFrontier
                 {
                     Character.learnedSpells.Add(spell);
                     CurrentSpell = spell;
-                    ShowNotice("Victory · learned " + SpellLabel(spell) + " for your bound grimoire!");
+                    ShowNotice("Learned " + SpellLabel(spell) + " · " + rewardSummary);
                 }
             }
-            else ShowNotice("Victory · skill points and rare materials earned");
+            else ShowNotice("Boss defeated · " + rewardSummary + " · rare materials secured");
             SaveCurrentState();
+        }
+
+        private int AwardExperience(int amount)
+        {
+            if (Character == null || amount <= 0) return 0;
+            int previousLevel = Character.level;
+            Character.experience += amount;
+            while (Character.level < 99 && Character.experience >= ExperienceThreshold(Character.level + 1))
+            {
+                Character.level++;
+                Character.skillPoints++;
+            }
+            int levelsGained = Character.level - previousLevel;
+            if (levelsGained > 0)
+            {
+                PlayerHealth = Mathf.Min(MaxHealth, PlayerHealth + 15f * levelsGained);
+                Character.health = Mathf.CeilToInt(PlayerHealth);
+            }
+            return levelsGained;
+        }
+
+        private static int ExperienceThreshold(int targetLevel)
+        {
+            int level = Mathf.Max(1, targetLevel);
+            return 50 * (level - 1) * level;
         }
 
         public void Collect(ResourceKind kind, int amount)
         {
+            Collect(kind, amount, ResourceKind.Timber, 0);
+        }
+
+        public void Collect(ResourceKind kind, int amount, ResourceKind bonusKind, int bonusAmount)
+        {
+            if (Character == null) return;
             Character.inventory.Add(kind, amount);
-            ShowNotice("+" + amount + " " + kind.ToString().ToLowerInvariant());
+            int experience = 4 + amount * 2;
+            string reward = "+" + amount + " " + kind.ToString().ToLowerInvariant();
+            if (bonusAmount > 0)
+            {
+                Character.inventory.Add(bonusKind, bonusAmount);
+                experience += 4 + bonusAmount * 2;
+                reward += " · +" + bonusAmount + " " + bonusKind.ToString().ToLowerInvariant();
+            }
+            int levelsGained = AwardExperience(experience);
+            string notice = reward + " · +" + experience + " XP";
+            if (levelsGained > 0) notice = "LEVEL UP · " + Character.level + " · +" + levelsGained + " skill point(s) · " + notice;
+            ShowResourceNotice(notice, kind, bonusKind, bonusAmount > 0);
             SaveData.Save();
         }
 
@@ -2087,26 +2800,37 @@ namespace MosslightFrontier
         public void EnemyDefeated(EnemyActor enemy)
         {
             if (enemy == null || Character == null) return;
-            int coins = enemy.kind == EnemyKind.HollowWisp ? 4 : enemy.kind == EnemyKind.AshHound ? 3 : 2;
+            huntStreak = huntStreakTimer > 0f ? huntStreak + 1 : 1;
+            huntStreakTimer = 8f;
+            int streakBonus = Mathf.Clamp(huntStreak - 1, 0, 5);
+            int coins = (enemy.kind == EnemyKind.HollowWisp ? 4 : enemy.kind == EnemyKind.AshHound ? 3 : 2) + streakBonus;
             Character.coins += coins;
-            Character.experience += 18;
+            string salvage;
             if (enemy.kind == EnemyKind.HollowWisp)
             {
                 Character.inventory.crystal += 1;
-                if (UnityEngine.Random.value < 0.35f) Character.inventory.amber += 1;
+                salvage = "+1 crystal";
+                if (UnityEngine.Random.value < 0.35f) { Character.inventory.amber += 1; salvage += " · +1 amber"; }
             }
             else if (enemy.kind == EnemyKind.AshHound)
             {
                 Character.inventory.iron += 1;
-                if (UnityEngine.Random.value < 0.35f) Character.inventory.coal += 1;
+                salvage = "+1 iron";
+                if (UnityEngine.Random.value < 0.35f) { Character.inventory.coal += 1; salvage += " · +1 coal"; }
             }
             else
             {
                 Character.inventory.fiber += 1;
-                if (UnityEngine.Random.value < 0.3f) Character.inventory.mooncap += 1;
+                salvage = "+1 fiber";
+                if (UnityEngine.Random.value < 0.3f) { Character.inventory.mooncap += 1; salvage += " · +1 mooncap"; }
             }
+            int experienceReward = 18 + streakBonus * 2;
+            int levelsGained = AwardExperience(experienceReward);
             SaveData.Save();
-            ShowNotice("Creature defeated · +" + coins + " coins and salvage");
+            string reward = "+" + coins + " coins · +" + experienceReward + " XP · " + salvage;
+            if (huntStreak > 1) reward += " · HUNT ×" + huntStreak + " · bonus +" + streakBonus;
+            if (levelsGained > 0) reward = "LEVEL UP · " + Character.level + " · +" + levelsGained + " skill point(s) · " + reward;
+            ShowNotice(reward);
             Destroy(enemy.gameObject);
         }
 
@@ -2118,6 +2842,9 @@ namespace MosslightFrontier
             {
                 case "spell_stormcall": price = 16; break;
                 case "spell_froststep": price = 18; break;
+                case "spell_verdant": price = 20; break;
+                case "spell_echoing": price = 22; break;
+                case "spell_cometfall": price = 25; break;
                 case "tonic": price = 6; break;
                 case "iron_bundle": price = 8; break;
                 case "crystal_bundle": price = 9; break;
@@ -2130,7 +2857,7 @@ namespace MosslightFrontier
                 case "ward_kit": price = 15; break;
                 default: return false;
             }
-            string spell = offerId == "spell_stormcall" ? "Stormcall" : offerId == "spell_froststep" ? "Froststep" : string.Empty;
+            string spell = offerId == "spell_stormcall" ? "Stormcall" : offerId == "spell_froststep" ? "Froststep" : offerId == "spell_verdant" ? "VerdantSnare" : offerId == "spell_echoing" ? "EchoingArcs" : offerId == "spell_cometfall" ? "Cometfall" : string.Empty;
             if (!string.IsNullOrEmpty(spell) && Character.learnedSpells.Contains(spell))
             {
                 ShowNotice("That page is already written in your grimoire");
@@ -2367,7 +3094,8 @@ namespace MosslightFrontier
 
         private bool CanPlaceBuilding(Vector3 at, float yaw, BuildKind kind, out string reason)
         {
-            if (Player == null || Vector3.Distance(at, Player.transform.position) > 13f) { reason = "Build within 13 metres"; return false; }
+            if (Player == null) { reason = "Player not ready"; return false; }
+            if (Vector3.Distance(at, Player.transform.position) > 13f) { reason = "Move closer · within 13 m"; return false; }
             Vector3 size = PlacementSize(kind, BuildStationKind);
             Vector3 center = at + Vector3.up * (size.y * 0.5f);
             Vector3 half = size * 0.46f;
@@ -2377,7 +3105,7 @@ namespace MosslightFrontier
                 Collider c = overlaps[i];
                 if (c == null || c.GetComponentInParent<PlayerAvatar>() != null) continue;
                 if (c.gameObject.name == "Mosslight ground" || c.gameObject.name == "Hollowglen road" || c.gameObject.name == "Plaza stone") continue;
-                reason = "That spot is blocked · move the ghost to open ground";
+                reason = DescribeBuildObstacle(c);
                 return false;
             }
             reason = string.Empty;
@@ -2399,12 +3127,27 @@ namespace MosslightFrontier
             buildGhostRenderer = buildGhost.GetComponent<Renderer>();
         }
 
+        private string DescribeBuildObstacle(Collider obstacle)
+        {
+            if (obstacle == null) return "Something is in the way";
+            if (obstacle.GetComponentInParent<NpcActor>() != null) return "Someone is standing there";
+            for (Transform part = obstacle.transform; part != null && part != worldRoot; part = part.parent)
+            {
+                string label = part.name.ToLowerInvariant();
+                if (label.Contains("tree") || label.Contains("oak") || label.Contains("pine")) return "A tree is in the way";
+                if (label.Contains("rock") || label.Contains("ore")) return "A rock is in the way";
+                if (label.Contains("wall") || label.Contains("house") || label.Contains("building")) return "Another structure is in the way";
+                if (label.Contains("guard") || label.Contains("villager")) return "Someone is standing there";
+            }
+            return "Something is in the way";
+        }
         private void UpdateBuildPreview(Vector3 cursorWorld)
         {
             if (buildGhost == null) CreateBuildGhost();
             if (buildGhost == null) return;
             Vector3 at = SnapBuildPoint(cursorWorld);
-            BuildPreviewValid = CanPlaceBuilding(at, BuildRotation, BuildModeKind, out _);
+            BuildPreviewValid = CanPlaceBuilding(at, BuildRotation, BuildModeKind, out string reason);
+            BuildPreviewReason = BuildPreviewValid ? "Ready to place" : reason;
             buildGhost.transform.position = at + Vector3.up * (PlacementSize(BuildModeKind, BuildStationKind).y * 0.5f);
             buildGhost.transform.rotation = Quaternion.Euler(0, BuildRotation, 0);
             if (buildGhostRenderer != null)
@@ -2417,6 +3160,7 @@ namespace MosslightFrontier
             buildGhost = null;
             buildGhostRenderer = null;
             BuildPreviewValid = false;
+            BuildPreviewReason = "Aim at open ground";
         }
 
         private void CreateBuilding(BuildRecord record, bool saveNotNeeded)
@@ -2622,9 +3366,27 @@ namespace MosslightFrontier
         }
         public int MaxHealthDisplay => Mathf.RoundToInt(MaxHealth);
         public float HealthFraction => MaxHealth > 0 ? Mathf.Clamp01(PlayerHealth / MaxHealth) : 1;
+        public int ExperienceForNextLevel => Character == null || Character.level >= 99 ? 0 : ExperienceThreshold(Character.level + 1) - ExperienceThreshold(Character.level);
+        public int ExperienceInCurrentLevel => Character == null ? 0 : Mathf.Max(0, Character.experience - ExperienceThreshold(Character.level));
+        public int ExperienceToNextLevel => Mathf.Max(0, ExperienceForNextLevel - ExperienceInCurrentLevel);
+        public float ExperienceFraction => Character == null ? 0f : Character.level >= 99 ? 1f : Mathf.Clamp01((float)ExperienceInCurrentLevel / Mathf.Max(1, ExperienceForNextLevel));
         public float BossHealthFraction => CurrentBoss != null && CurrentBoss.maxHealth > 0 ? Mathf.Clamp01(CurrentBoss.health / CurrentBoss.maxHealth) : 0;
         public string NoticeText => noticeTimer > 0 ? Notice : string.Empty;
+        public int NoticeResourceIconA => noticeTimer > 0 ? noticeResourceIconA : -1;
+        public int NoticeResourceIconB => noticeTimer > 0 ? noticeResourceIconB : -1;
         public bool IsHurt => hurtFlash > 0;
+        public float DamageDirectionFraction => Mathf.Clamp01(damageDirectionTimer / 0.42f);
+        public float DamageDirectionAngle => damageDirectionAngle;
+        public float CombatHitFraction => Mathf.Clamp01(combatHitTimer / 0.24f);
+        public bool CombatTargetIsBoss => combatTargetBoss != null && combatTargetBoss.health > 0;
+        public bool HasCombatTarget => (combatTargetBoss != null && combatTargetBoss.health > 0) || (combatTargetEnemy != null && combatTargetEnemy.health > 0);
+        public string CombatTargetName => combatTargetBoss != null ? combatTargetBoss.DisplayName : combatTargetEnemy == null ? string.Empty : combatTargetEnemy.kind == EnemyKind.AshHound ? "Ash Hound" : combatTargetEnemy.kind == EnemyKind.HollowWisp ? "Hollow Wisp" : "Bogling";
+        public float CombatTargetHealthFraction => combatTargetBoss != null ? Mathf.Clamp01(combatTargetBoss.health / Mathf.Max(1f, combatTargetBoss.maxHealth)) : combatTargetEnemy != null ? Mathf.Clamp01(combatTargetEnemy.health / Mathf.Max(1f, combatTargetEnemy.maxHealth)) : 0f;
+        public string CombatTargetHealthText => combatTargetBoss != null ? Mathf.CeilToInt(combatTargetBoss.health) + " / " + Mathf.CeilToInt(combatTargetBoss.maxHealth) : combatTargetEnemy != null ? Mathf.CeilToInt(combatTargetEnemy.health) + " / " + Mathf.CeilToInt(combatTargetEnemy.maxHealth) : string.Empty;
+        public bool CombatKillMarkerActive => combatKillTimer > 0;
+        public int HuntStreak => huntStreak;
+        public float HuntStreakFraction => Mathf.Clamp01(huntStreakTimer / 8f);
+        public void RegisterCombatHit(bool killed) { combatHitTimer = 0.24f; combatKillTimer = killed ? 0.72f : 0f; }
         public string CurrentWorldName => World != null ? World.name : "";
         public int BossesDefeated => World != null ? World.bossesDefeated : 0;
         public string PortalPrompt
@@ -2637,7 +3399,8 @@ namespace MosslightFrontier
             }
         }
 
-        public void ShowNotice(string text) { Notice = text; noticeTimer = 2.5f; }
+        public void ShowNotice(string text) { Notice = text; noticeTimer = 2.5f; noticeResourceIconA = -1; noticeResourceIconB = -1; }
+        private void ShowResourceNotice(string text, ResourceKind primary, ResourceKind bonus, bool hasBonus) { ShowNotice(text); noticeResourceIconA = (int)primary; noticeResourceIconB = hasBonus ? (int)bonus : -1; }
 
         public void ToggleDeveloperFlight()
         {

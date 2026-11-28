@@ -70,6 +70,7 @@ namespace MosslightFrontier
         public float z;
         // Places the player has discovered in this world (serialized MapMarker strings).
         public List<string> mapMarkers = new List<string>();
+        public List<string> visitedLandmarks = new List<string>();
     }
 
     [Serializable]
